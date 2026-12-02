@@ -1,8 +1,10 @@
-/* flow-canvas-editor v1 — 自包含可编辑流程图画板。
+/* flow-canvas-editor v2 — 自包含可编辑画板（流程图 + 趋势图）。
  * 用法：在 HTML 中放置 <script type="application/json" data-flow-canvas data-title="标题">{"nodes":[...],"edges":[...]}<\/script>
+ * 趋势图数据块：{"kind":"chart","labels":[...],"series":[{"name","color","values":[...]}],"area":true}
  * 然后原样内联本脚本（每份文档一次）。脚本会在数据块后自动挂载画板。
- * 能力：拖拽节点 / 双击改文字 / 增删节点与连线 / 缩放平移 / 撤销重做 /
- *       自动保存(localStorage) / 保存HTML / 导出导入JSON / 导出PNG。
+ * 默认只读展示（无工具栏/提示）；鼠标悬停图右上角出现「编辑」，点击后才进入编辑模式。
+ * 能力：拖拽节点 / 双击改文字 / 增删节点与连线 / 趋势图拖点改值 / 增删数据点与系列 /
+ *       缩放平移 / 撤销重做 / 自动保存(localStorage) / 保存HTML / 导出导入JSON / 导出PNG。
  */
 (function () {
   'use strict';
@@ -16,6 +18,7 @@
     para:    { fill: '#f5f3ff', stroke: '#7c3aed', text: '#5b21b6', w: 170, h: 56 }
   };
   var SHAPE_NAMES = { rounded: '过程', rect: '矩形', diamond: '判断', ellipse: '开始/结束', para: '输入/输出' };
+  var CHART_COLORS = ['#2563eb', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16'];
   var FONT = "-apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
   var registry = [];
   var uidCounter = 0;
@@ -61,6 +64,19 @@
   // ── 样式（只注入一次，全部以 .fc- 前缀作用域隔离）──────────────────────
   var CSS = [
     '.fc-root{margin:18px 0;border:1px solid #22304d;border-radius:12px;overflow:hidden;background:#0d1526;box-shadow:0 6px 24px rgba(8,15,35,.18);font-family:' + FONT + '}',
+    '.fc-root.fc-view{background:#fcfdff;border-color:#d9e2ef;box-shadow:0 2px 12px rgba(15,23,42,.08)}',
+    '.fc-root.fc-view .fc-bar,.fc-root.fc-view .fc-hint{display:none}',
+    '.fc-root.fc-view .fc-canvas{background:#fcfdff}',
+    '.fc-root.fc-view .fc-canvas svg{background-image:none}',
+    '.fc-root.fc-chart .fc-graph-only{display:none}',
+    '.fc-root.fc-graph .fc-chart-only{display:none}',
+    '.fc-fab{position:absolute;top:10px;right:10px;z-index:25;display:inline-flex;align-items:center;gap:6px;border:1px solid #2a3a5e;background:rgba(13,21,38,.88);color:#e2ecff;font-size:12px;line-height:1;padding:7px 13px;border-radius:999px;cursor:pointer;font-family:inherit;opacity:0;transition:opacity .18s,background .15s;backdrop-filter:blur(4px)}',
+    '.fc-fab svg{width:13px;height:13px}',
+    '.fc-canvas:hover .fc-fab,.fc-fab:focus-visible{opacity:1}',
+    '.fc-fab:hover{background:#1d4ed8;border-color:#3b82f6}',
+    '.fc-root.fc-editing .fc-fab{opacity:1;background:linear-gradient(90deg,#2563eb,#0891b2);border-color:#38bdf8;font-weight:600}',
+    '@media (hover:none){.fc-fab{opacity:.95}}',
+    '.fc-tip{position:absolute;z-index:26;pointer-events:none;background:#0d1526;color:#e2ecff;border:1px solid #38bdf8;font-size:11px;padding:4px 9px;border-radius:8px;white-space:nowrap;transform:translate(-50%,-135%);box-shadow:0 4px 14px rgba(8,15,35,.3)}',
     '.fc-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;background:linear-gradient(180deg,#111c33,#0c1424);border-bottom:1px solid #22304d}',
     '.fc-title{color:#7dd3fc;font-weight:700;font-size:13px;margin-right:6px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.fc-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid #2a3a5e;background:#182642;color:#cfe0ff;font-size:12px;line-height:1;padding:6px 9px;border-radius:8px;cursor:pointer;font-family:inherit;transition:background .15s,border-color .15s}',
@@ -101,7 +117,11 @@
     save: 'M3 2h8l3 3v9H2V2h1zM5 2v4h5V2M4 9h8v5H4z',
     png: 'M2 3h12v10H2zM2 10l4-3 3 2 3-4 2 3',
     json: 'M5 2C3.5 2 4 5 2.5 5.5 4 6 3.5 9 5 9M11 2c1.5 0 1 3 2.5 3.5C12 6 12.5 9 11 9',
-    imp: 'M8 2v8M5 7l3 3 3-3M2 12h12'
+    imp: 'M8 2v8M5 7l3 3 3-3M2 12h12',
+    pencil: 'M2 14l1-4 8-8 3 3-8 8-4 1zM9 4l3 3',
+    check: 'M3 8.5l3.5 3.5L13 4',
+    point: 'M2 11l4-5 3 3 5-7M2 14h12',
+    series: 'M3 12l3-4 3 2 4-6M3 3v10h10'
   };
   function icon(name) {
     return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="' + ICONS[name] + '"/></svg>';
@@ -186,6 +206,19 @@
       if (n.label == null) n.label = '';
     });
     data.edges.forEach(function (e) { if (!e.id) e.id = uid('e'); });
+    var isChart = data.kind === 'chart';
+    if (isChart) {
+      if (!Array.isArray(data.labels)) data.labels = [];
+      if (!Array.isArray(data.series)) data.series = [];
+      data.series.forEach(function (s, si) {
+        if (!Array.isArray(s.values)) s.values = [];
+        if (!s.name) s.name = '系列' + (si + 1);
+        if (!s.color) s.color = CHART_COLORS[si % CHART_COLORS.length];
+        while (s.values.length < data.labels.length) s.values.push(0);
+      });
+      data.nodes = [];
+      data.edges = [];
+    }
     var pristine = clone(data);
     var title = scriptEl.getAttribute('data-title') || data.title || '流程图';
     var storeKey = 'fc:' + (location.pathname || 'doc') + ':' + (scriptEl.getAttribute('data-id') || data.id || title || index);
@@ -199,13 +232,17 @@
       }
     } catch (e) { /* 隐私模式等场景下忽略 */ }
 
-    var view = { x: 40, y: 40, k: 1 };
-    var selection = null;           // {type:'node'|'edge', id}
+    // chart 不参与平移/缩放：view 必须归零，否则内容偏移 40px 导致右侧/底部裁切、hover 错位
+    var view = isChart ? { x: 0, y: 0, k: 1 } : { x: 40, y: 40, k: 1 };
+    var fitted = false;
+    var editMode = false;
+    var selection = null;           // {type:'node'|'edge', id} 或 chart: {type:'point'|'xlabel'|'series', ...}
     var hoverId = null;
     var connectMode = false, connectFrom = null;
     var snapOn = true;
     var undoStack = [], redoStack = [];
     var drag = null;                // move / pan / link / resize
+    var lastDown = { t: 0, x: 0, y: 0, key: '' }; // 手动双击检测（pointerdown 重渲染会拆掉原生 dblclick 的 target）
     var raf = 0, saveTimer = 0;
 
     // DOM 骨架
@@ -216,6 +253,7 @@
       scriptEl.parentNode.insertBefore(root, scriptEl.nextSibling);
     }
     root.innerHTML = '';
+    root.classList.add(isChart ? 'fc-chart' : 'fc-graph');
     var bar = document.createElement('div');
     bar.className = 'fc-bar';
     var shapeOpts = Object.keys(SHAPES).map(function (k) {
@@ -223,24 +261,27 @@
     }).join('');
     bar.innerHTML =
       '<span class="fc-title"></span>' +
-      '<select class="fc-shape" title="新节点形状">' + shapeOpts + '</select>' +
-      '<button class="fc-btn" data-act="add" title="添加节点（也可双击空白处）">' + icon('plus') + '节点</button>' +
-      '<button class="fc-btn" data-act="connect" title="连线模式：依次点击两个节点">' + icon('link') + '连线</button>' +
+      '<select class="fc-shape fc-graph-only" title="新节点形状">' + shapeOpts + '</select>' +
+      '<button class="fc-btn fc-graph-only" data-act="add" title="添加节点（也可双击空白处）">' + icon('plus') + '节点</button>' +
+      '<button class="fc-btn fc-chart-only" data-act="addpoint" title="追加一个数据点">' + icon('point') + '数据点</button>' +
+      '<button class="fc-btn fc-chart-only" data-act="addseries" title="追加一条系列">' + icon('series') + '系列</button>' +
+      '<button class="fc-btn fc-graph-only" data-act="connect" title="连线模式：依次点击两个节点">' + icon('link') + '连线</button>' +
       '<button class="fc-btn fc-danger" data-act="del" title="删除所选 (Delete)">' + icon('trash') + '</button>' +
       '<span class="fc-sep"></span>' +
       '<button class="fc-btn" data-act="undo" title="撤销 (Ctrl+Z)">' + icon('undo') + '</button>' +
       '<button class="fc-btn" data-act="redo" title="重做 (Ctrl+Y)">' + icon('redo') + '</button>' +
-      '<button class="fc-btn fc-on" data-act="grid" title="网格吸附">' + icon('grid') + '</button>' +
-      '<span class="fc-sep"></span>' +
-      '<button class="fc-btn" data-act="zout" title="缩小">' + icon('zout') + '</button>' +
-      '<button class="fc-btn fc-zoom" data-act="zreset" title="重置为 100%">100%</button>' +
-      '<button class="fc-btn" data-act="zin" title="放大">' + icon('zin') + '</button>' +
-      '<button class="fc-btn" data-act="fit" title="适应画布">' + icon('fit') + '</button>' +
+      '<button class="fc-btn fc-on fc-graph-only" data-act="grid" title="网格吸附">' + icon('grid') + '</button>' +
+      '<span class="fc-sep fc-graph-only"></span>' +
+      '<button class="fc-btn fc-graph-only" data-act="zout" title="缩小">' + icon('zout') + '</button>' +
+      '<button class="fc-btn fc-zoom fc-graph-only" data-act="zreset" title="重置为 100%">100%</button>' +
+      '<button class="fc-btn fc-graph-only" data-act="zin" title="放大">' + icon('zin') + '</button>' +
+      '<button class="fc-btn fc-graph-only" data-act="fit" title="适应画布">' + icon('fit') + '</button>' +
       '<span class="fc-sep"></span>' +
       '<button class="fc-btn fc-primary" data-act="save" title="保存修改后的完整 HTML">' + icon('save') + '保存</button>' +
       '<button class="fc-btn" data-act="png" title="导出 PNG 图片">' + icon('png') + 'PNG</button>' +
       '<button class="fc-btn" data-act="json" title="导出图数据 JSON">' + icon('json') + 'JSON</button>' +
       '<button class="fc-btn" data-act="import" title="导入图数据 JSON">' + icon('imp') + '导入</button>' +
+      '<button class="fc-btn" data-act="done" title="退出编辑模式">' + icon('check') + '完成</button>' +
       '<span class="fc-status"></span>';
     bar.querySelector('.fc-title').textContent = title;
     var canvasDiv = document.createElement('div');
@@ -260,6 +301,14 @@
     hint.innerHTML = '<span>双击改文字 · 拖动移动 · 拖圆点连线 · Delete 删除 · Ctrl+Z 撤销</span><b title="关闭提示">✕</b>';
     hint.querySelector('b').addEventListener('click', function () { hint.remove(); });
     canvasDiv.appendChild(hint);
+    var fab = document.createElement('button');
+    fab.type = 'button';
+    fab.className = 'fc-fab';
+    canvasDiv.appendChild(fab);
+    var tip = document.createElement('div');
+    tip.className = 'fc-tip';
+    tip.style.display = 'none';
+    canvasDiv.appendChild(tip);
     var fileInput = document.createElement('input');
     fileInput.type = 'file';
     fileInput.accept = '.json,application/json';
@@ -273,10 +322,17 @@
     var editor = null; // 打开的文字编辑框
 
     function snap(v) { return snapOn ? Math.round(v / 10) * 10 : Math.round(v); }
-    function rect() { return svg.getBoundingClientRect(); }
+    // 祖先可能有 transform:scale（如缩放演示 deck）：宽高返回未缩放布局尺寸，
+    // scale 用于把屏幕坐标换算回画布局部坐标
+    function rect() {
+      var r = svg.getBoundingClientRect();
+      var w = svg.clientWidth, h = svg.clientHeight;
+      var s = (w > 0 && r.width > 0) ? r.width / w : 1;
+      return { left: r.left, top: r.top, width: w || r.width, height: h || r.height, scale: s };
+    }
     function world(e) {
       var r = rect();
-      return [(e.clientX - r.left - view.x) / view.k, (e.clientY - r.top - view.y) / view.k];
+      return [((e.clientX - r.left) / r.scale - view.x) / view.k, ((e.clientY - r.top) / r.scale - view.y) / view.k];
     }
     function applyView() {
       gWorld.setAttribute('transform', 'translate(' + view.x + ' ' + view.y + ') scale(' + view.k + ')');
@@ -312,6 +368,30 @@
       setTimeout(function () { t.remove(); }, ms || 2200);
     }
     function mutated() { render(); autosave(); }
+    function syncFab() {
+      fab.innerHTML = editMode ? icon('check') + '完成' : icon('pencil') + '编辑';
+      fab.title = editMode ? '退出编辑模式，回到只读展示' : '进入编辑模式';
+    }
+    function setEditMode(on) {
+      editMode = on;
+      root.classList.toggle('fc-view', !on);
+      root.classList.toggle('fc-editing', on);
+      syncFab();
+      if (!on) {
+        closeEditor(true);
+        selection = null;
+        connectFrom = null;
+        drag = null;
+        hoverId = null;
+        hideTip();
+        if (!isChart) fit();
+      }
+      render();
+    }
+    fab.addEventListener('click', function () { setEditMode(!editMode); });
+    function hideTip() { tip.style.display = 'none'; }
+    // 聚焦不滚动页面：避免编辑中画布/页面跳动（deck 缩放舞台尤其敏感）
+    function focusNoScroll(el) { try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); } }
 
     // ── 渲染 ──
     function shapeNode(n, attrs) {
@@ -323,7 +403,9 @@
     }
     function render() {
       applyView();
+      svg.style.backgroundImage = (editMode && !isChart) ? '' : 'none';
       while (gWorld.firstChild) gWorld.removeChild(gWorld.firstChild);
+      if (isChart) { renderChart(); updateBar(); return; }
       var edgeLayer = svgEl('g', {});
       var nodeLayer = svgEl('g', {});
       var uiLayer = svgEl('g', { 'data-ui': '1' });
@@ -335,7 +417,7 @@
         var a = byId(data, e.from), b = byId(data, e.to);
         if (!a || !b) return;
         var r = route(a, b);
-        var isSel = selection && selection.type === 'edge' && selection.id === e.id;
+        var isSel = editMode && selection && selection.type === 'edge' && selection.id === e.id;
         var color = isSel ? '#2563eb' : '#64748b';
         var g = svgEl('g', { 'data-eid': e.id });
         g.appendChild(svgEl('path', { d: r.d, fill: 'none', stroke: 'transparent', 'stroke-width': 16, 'pointer-events': 'stroke' }));
@@ -357,7 +439,7 @@
 
       data.nodes.forEach(function (n) {
         var st = sel(n);
-        var isSel = selection && selection.type === 'node' && selection.id === n.id;
+        var isSel = editMode && selection && selection.type === 'node' && selection.id === n.id;
         var g = svgEl('g', { 'data-nid': n.id, transform: 'translate(' + n.x + ' ' + n.y + ')', cursor: 'move' });
         g.appendChild(shapeNode(n, {
           fill: n.fill || st.fill, stroke: n.stroke || st.stroke, 'stroke-width': 1.6, filter: 'url(#fc-shadow)'
@@ -375,14 +457,14 @@
           t.textContent = ln;
           g.appendChild(t);
         });
-        if (isSel || connectFrom === n.id) {
+        if (isSel || (editMode && connectFrom === n.id)) {
           g.appendChild(shapeNode(n, { fill: 'none', stroke: '#2563eb', 'stroke-width': 2.4, 'data-ui': '1', 'pointer-events': 'none' }));
         }
         if (isSel) {
           g.appendChild(svgEl('rect', { x: n.w - 5, y: n.h - 5, width: 10, height: 10, rx: 2, fill: '#fff', stroke: '#2563eb', 'stroke-width': 1.6, cursor: 'nwse-resize', 'data-resize': n.id, 'data-ui': '1' }));
         }
         nodeLayer.appendChild(g);
-        if (isSel || hoverId === n.id || connectMode) {
+        if (editMode && (isSel || hoverId === n.id || connectMode)) {
           ['l', 'r', 't', 'b'].forEach(function (side) {
             var a = anchor(n, side);
             uiLayer.appendChild(svgEl('circle', { cx: a[0], cy: a[1], r: 5.5, fill: '#fff', stroke: '#2563eb', 'stroke-width': 2, cursor: 'crosshair', 'data-port': side, 'data-nid': n.id }));
@@ -414,13 +496,17 @@
       svg.classList.toggle('fc-connect', connectMode);
     }
     function fit() {
+      if (isChart) return;
       var bb = bbox(data);
       var r = rect();
-      if (!bb) { view = { x: 40, y: 40, k: 1 }; applyView(); return; }
+      // 容器尚未显示（如 display:none 的幻灯片）时不做 fit，等可见后由 IntersectionObserver 补
+      if (r.width < 40 || r.height < 40) return;
+      if (!bb) { view = { x: 40, y: 40, k: 1 }; applyView(); fitted = true; return; }
       var k = clamp(Math.min((r.width - 90) / bb.w, (r.height - 90) / bb.h), 0.25, 1.4);
       view.k = k;
       view.x = (r.width - bb.w * k) / 2 - bb.x * k;
       view.y = (r.height - bb.h * k) / 2 - bb.y * k;
+      fitted = true;
       applyView();
     }
     function zoomAt(f, mx, my) {
@@ -443,7 +529,7 @@
         mutated();
       }
       ed.input.remove();
-      svg.focus();
+      focusNoScroll(svg);
     }
     function openEditor(sx, sy, sw, sh, old, apply) {
       closeEditor(true);
@@ -456,7 +542,7 @@
       ta.style.height = Math.max(38, sh) + 'px';
       canvasDiv.appendChild(ta);
       editor = { input: ta, old: old, apply: apply };
-      ta.focus();
+      focusNoScroll(ta);
       ta.select();
       ta.addEventListener('keydown', function (ev) {
         ev.stopPropagation();
@@ -474,6 +560,142 @@
       if (!a || !b) return;
       var m = route(a, b).mid;
       openEditor(m[0] * view.k + view.x - 70, m[1] * view.k + view.y - 19, 140, 38, e.label || '', function (v) { e.label = v; });
+    }
+
+    // ── 趋势图（chart 模式）──
+    var CL = null;
+    function niceStep(raw) {
+      var p = Math.pow(10, Math.floor(Math.log(raw || 1) / Math.LN10));
+      var f = raw / p;
+      return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+    }
+    function chartLayout() {
+      var r = rect();
+      var L = 64, R = 22, T = 36, B = 46;
+      var w = Math.max(80, r.width - L - R), h = Math.max(60, r.height - T - B);
+      var mn = 0, mx = 1;
+      data.series.forEach(function (s) {
+        s.values.forEach(function (v) { v = +v || 0; if (v < mn) mn = v; if (v > mx) mx = v; });
+      });
+      var step = niceStep((mx - mn) / 4);
+      mn = Math.floor(mn / step) * step;
+      mx = Math.ceil(mx / step) * step;
+      if (mx === mn) mx = mn + step;
+      return { L: L, T: T, w: w, h: h, mn: mn, mx: mx, step: step };
+    }
+    function cx(i) {
+      var n = data.labels.length;
+      return CL.L + (n <= 1 ? CL.w / 2 : CL.w * i / (n - 1));
+    }
+    function cy(v) { return CL.T + CL.h * (1 - ((+v || 0) - CL.mn) / (CL.mx - CL.mn)); }
+    function invY(y) { return CL.mn + (1 - (y - CL.T) / CL.h) * (CL.mx - CL.mn); }
+    function legendPos(si) {
+      var lx = CL.L, ly = 10;
+      for (var q = 0; q < si; q++) {
+        var wq = 16 + measureCtx.measureText(data.series[q].name).width + 22;
+        if (lx + wq > CL.L + CL.w) { lx = CL.L; ly += 18; }
+        lx += wq;
+      }
+      return { x: lx, y: ly };
+    }
+    function renderChart() {
+      CL = chartLayout();
+      var g = svgEl('g', {});
+      gWorld.appendChild(g);
+      var ui = svgEl('g', { 'data-ui': '1' });
+      gWorld.appendChild(ui);
+      for (var v = CL.mn; v <= CL.mx + 1e-9; v += CL.step) {
+        var y = cy(v);
+        g.appendChild(svgEl('line', { x1: CL.L, y1: y, x2: CL.L + CL.w, y2: y, stroke: Math.abs(v) < 1e-9 ? '#b6c2d6' : '#e3eaf4', 'stroke-width': 1 }));
+        var tl = svgEl('text', { x: CL.L - 8, y: y, 'text-anchor': 'end', 'dominant-baseline': 'middle', 'font-size': 11, 'font-family': FONT, fill: '#8fa3b8' });
+        tl.textContent = String(+v.toFixed(4));
+        g.appendChild(tl);
+      }
+      g.appendChild(svgEl('line', { x1: CL.L, y1: CL.T, x2: CL.L, y2: CL.T + CL.h, stroke: '#b6c2d6', 'stroke-width': 1 }));
+      if (data.yUnit) {
+        var un = svgEl('text', { x: CL.L - 8, y: CL.T - 14, 'text-anchor': 'end', 'font-size': 11, 'font-family': FONT, fill: '#8fa3b8' });
+        un.textContent = data.yUnit;
+        g.appendChild(un);
+      }
+      var every = Math.max(1, Math.ceil(data.labels.length * 52 / CL.w));
+      data.labels.forEach(function (lb, i) {
+        if (i % every !== 0 && i !== data.labels.length - 1) return;
+        var t = svgEl('text', { x: cx(i), y: CL.T + CL.h + 20, 'text-anchor': 'middle', 'font-size': 11.5, 'font-family': FONT, fill: '#5b6b82', 'data-xlabel': i, cursor: editMode ? 'text' : 'default' });
+        t.textContent = lb;
+        g.appendChild(t);
+        if (editMode && selection && selection.type === 'xlabel' && selection.i === i) {
+          ui.appendChild(svgEl('rect', { x: cx(i) - 24, y: CL.T + CL.h + 6, width: 48, height: 20, rx: 6, fill: 'none', stroke: '#2563eb', 'stroke-width': 1.6, 'pointer-events': 'none' }));
+        }
+      });
+      data.series.forEach(function (s, si) {
+        var isSelS = editMode && selection && selection.type === 'series' && selection.s === si;
+        var lp = legendPos(si);
+        g.appendChild(svgEl('rect', { x: lp.x, y: lp.y, width: 11, height: 11, rx: 3, fill: s.color, 'data-series': si, cursor: editMode ? 'pointer' : 'default' }));
+        var nt = svgEl('text', { x: lp.x + 16, y: lp.y + 6, 'dominant-baseline': 'middle', 'font-size': 12, 'font-weight': isSelS ? 700 : 500, 'font-family': FONT, fill: isSelS ? '#1d4ed8' : '#42536b', 'data-series': si, cursor: editMode ? 'pointer' : 'default' });
+        nt.textContent = s.name;
+        g.appendChild(nt);
+      });
+      data.series.forEach(function (s, si) {
+        if (!data.labels.length) return;
+        var pts = s.values.map(function (val, i) { return [cx(i), cy(val)]; });
+        var line = pts.map(function (p) { return p[0] + ' ' + p[1]; }).join(' L');
+        if (data.area) {
+          g.appendChild(svgEl('path', { d: 'M' + line + ' L' + pts[pts.length - 1][0] + ' ' + (CL.T + CL.h) + ' L' + pts[0][0] + ' ' + (CL.T + CL.h) + ' Z', fill: s.color, opacity: 0.10, 'pointer-events': 'none' }));
+        }
+        g.appendChild(svgEl('path', { d: 'M' + line, fill: 'none', stroke: s.color, 'stroke-width': 2.2, 'stroke-linejoin': 'round', 'pointer-events': 'none' }));
+        pts.forEach(function (p, i) {
+          var isSelP = editMode && selection && selection.type === 'point' && selection.s === si && selection.i === i;
+          if (isSelP) ui.appendChild(svgEl('circle', { cx: p[0], cy: p[1], r: 8, fill: 'none', stroke: s.color, 'stroke-width': 2, 'pointer-events': 'none' }));
+          g.appendChild(svgEl('circle', { cx: p[0], cy: p[1], r: isSelP ? 4.6 : 3.6, fill: '#fff', stroke: s.color, 'stroke-width': 2, 'data-point': si + ':' + i, cursor: editMode ? 'grab' : 'default' }));
+          if (isSelP) {
+            var vt = svgEl('text', { x: p[0], y: p[1] - 13, 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': 700, 'font-family': FONT, fill: s.color, 'pointer-events': 'none' });
+            vt.textContent = String(s.values[i]);
+            ui.appendChild(vt);
+          }
+        });
+      });
+      if (!data.series.length || !data.labels.length) {
+        var et = svgEl('text', { x: CL.L + CL.w / 2, y: CL.T + CL.h / 2, 'text-anchor': 'middle', 'class': 'fc-empty', 'font-family': FONT });
+        et.textContent = '空白趋势图：点击「数据点」/「系列」开始添加数据';
+        ui.appendChild(et);
+      }
+    }
+    function chartHover(e) {
+      if (!CL) return;
+      var r = rect();
+      var mx = (e.clientX - r.left) / r.scale, my = (e.clientY - r.top) / r.scale;
+      var best = null, bd = 20;
+      data.series.forEach(function (s, si) {
+        s.values.forEach(function (val, i) {
+          var d = Math.hypot(cx(i) - mx, cy(val) - my);
+          if (d < bd) { bd = d; best = { s: si, i: i, x: cx(i), y: cy(val) }; }
+        });
+      });
+      if (!best) { hideTip(); return; }
+      var s = data.series[best.s];
+      tip.textContent = s.name + ' · ' + (data.labels[best.i] || '') + '：' + s.values[best.i] + (data.yUnit || '');
+      tip.style.display = 'block';
+      // 边缘数据点的提示框夹在画布内，避免被 overflow:hidden 裁切
+      var tw = tip.offsetWidth, th = tip.offsetHeight, rr = rect();
+      tip.style.left = clamp(best.x, tw / 2 + 6, Math.max(tw / 2 + 6, rr.width - tw / 2 - 6)) + 'px';
+      tip.style.top = Math.max(best.y, th * 1.35 + 4) + 'px';
+    }
+    function chartEdit(so) {
+      if (so.type === 'point') {
+        var s = data.series[so.s];
+        if (!s) return;
+        openEditor(cx(so.i) - 60, cy(s.values[so.i]) - 46, 120, 36, String(s.values[so.i]), function (val) {
+          var num = parseFloat(val);
+          if (isFinite(num)) s.values[so.i] = num;
+        });
+      } else if (so.type === 'xlabel') {
+        openEditor(cx(so.i) - 60, CL.T + CL.h + 4, 120, 34, data.labels[so.i], function (val) { data.labels[so.i] = val; });
+      } else if (so.type === 'series') {
+        var ss = data.series[so.s];
+        if (!ss) return;
+        var lp2 = legendPos(so.s);
+        openEditor(lp2.x, lp2.y - 6, 150, 32, ss.name, function (val) { ss.name = val; });
+      }
     }
 
     // ── 结构操作 ──
@@ -500,6 +722,18 @@
     }
     function deleteSelection() {
       if (!selection) return;
+      if (isChart) {
+        pushUndo();
+        if (selection.type === 'series') data.series.splice(selection.s, 1);
+        else {
+          var idx = selection.i;
+          data.labels.splice(idx, 1);
+          data.series.forEach(function (s) { s.values.splice(idx, 1); });
+        }
+        selection = null;
+        mutated();
+        return;
+      }
       pushUndo();
       if (selection.type === 'node') {
         var id = selection.id;
@@ -527,17 +761,60 @@
     }
 
     // ── 指针交互 ──
+    // 手动双击检测：pointerdown 选中即重渲染，原生 mousedown target 被拆除后
+    // 浏览器不再生成 click/dblclick，故用两次 pointerdown 的时距/位移判定
+    function isDbl(e, key) {
+      var now = Date.now();
+      var hit = lastDown.key === key && now - lastDown.t < 400 && Math.abs(e.clientX - lastDown.x) < 8 && Math.abs(e.clientY - lastDown.y) < 8;
+      lastDown = { t: hit ? 0 : now, x: e.clientX, y: e.clientY, key: key };
+      return hit;
+    }
     function onDown(e) {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (!editMode) return;
       closeEditor(true);
-      svg.focus();
+      focusNoScroll(svg);
       var w = world(e);
       var t = e.target;
+      if (isChart) {
+        var cp = t.closest ? t.closest('[data-point]') : null;
+        var xl = t.closest ? t.closest('[data-xlabel]') : null;
+        var lg = t.closest ? t.closest('[data-series]') : null;
+        var ck = cp ? 'p' + cp.getAttribute('data-point') : xl ? 'x' + xl.getAttribute('data-xlabel') : lg ? 's' + lg.getAttribute('data-series') : '';
+        if (ck && isDbl(e, ck)) {
+          e.preventDefault(); // 阻止默认 mousedown 聚焦 svg，否则编辑框立即 blur 关闭
+          drag = null;
+          if (cp) { var pp0 = cp.getAttribute('data-point').split(':'); chartEdit({ type: 'point', s: +pp0[0], i: +pp0[1] }); }
+          else if (xl) chartEdit({ type: 'xlabel', i: +xl.getAttribute('data-xlabel') });
+          else chartEdit({ type: 'series', s: +lg.getAttribute('data-series') });
+          return;
+        }
+        try { svg.setPointerCapture(e.pointerId); } catch (err) { /* 合成指针事件可能无活动 pointerId */ }
+        if (cp) {
+          var pp = cp.getAttribute('data-point').split(':');
+          selection = { type: 'point', s: +pp[0], i: +pp[1] };
+          drag = { type: 'cpoint', s: +pp[0], i: +pp[1], moved: false };
+          hideTip();
+        } else if (xl) selection = { type: 'xlabel', i: +xl.getAttribute('data-xlabel') };
+        else if (lg) selection = { type: 'series', s: +lg.getAttribute('data-series') };
+        else selection = null;
+        render();
+        return;
+      }
       var port = t.closest ? t.closest('[data-port]') : null;
       var resize = t.closest ? t.closest('[data-resize]') : null;
       var nodeG = t.closest ? t.closest('[data-nid]') : null;
       var edgeG = t.closest ? t.closest('[data-eid]') : null;
-      svg.setPointerCapture(e.pointerId);
+      var gk = nodeG ? 'n' + nodeG.getAttribute('data-nid') : edgeG ? 'e' + edgeG.getAttribute('data-eid') : (!port && !resize ? 'bg' : '');
+      if (gk && isDbl(e, gk)) {
+        e.preventDefault(); // 同上：保住编辑框焦点
+        drag = null;
+        if (nodeG) { var dn = byId(data, nodeG.getAttribute('data-nid')); if (dn) editNode(dn); }
+        else if (edgeG) { var de = null; data.edges.forEach(function (x) { if (x.id === edgeG.getAttribute('data-eid')) de = x; }); if (de) editEdge(de); }
+        else addNode(w[0], w[1]);
+        return;
+      }
+      try { svg.setPointerCapture(e.pointerId); } catch (err) { /* 同上 */ }
       if (port) {
         drag = { type: 'link', from: port.getAttribute('data-nid'), side: port.getAttribute('data-port'), wx: w[0], wy: w[1] };
         scheduleRender();
@@ -574,14 +851,23 @@
       render();
     }
     function onMove(e) {
+      if (!editMode) { if (isChart) chartHover(e); return; }
       var w = world(e);
       if (!drag) {
+        if (isChart) { chartHover(e); return; }
         var g = e.target.closest ? e.target.closest('[data-nid]') : null;
         var id = g ? g.getAttribute('data-nid') : null;
         if (id !== hoverId) { hoverId = id; scheduleRender(); }
         return;
       }
-      if (drag.type === 'move') {
+      if (drag.type === 'cpoint') {
+        var cs = data.series[drag.s];
+        if (!cs || !CL) return;
+        if (!drag.moved) { drag.moved = true; pushUndo(); }
+        var dec = CL.step >= 1 ? 0 : (CL.step >= 0.1 ? 1 : 2);
+        cs.values[drag.i] = +invY(w[1]).toFixed(dec);
+        scheduleRender();
+      } else if (drag.type === 'move') {
         var n = byId(data, drag.id);
         if (!n) return;
         if (!drag.moved) { drag.moved = true; pushUndo(); }
@@ -596,8 +882,9 @@
         rn.h = clamp(snap(drag.h0 + w[1] - drag.y0), 40, 400);
         scheduleRender();
       } else if (drag.type === 'pan') {
-        view.x = drag.vx + (e.clientX - drag.sx);
-        view.y = drag.vy + (e.clientY - drag.sy);
+        var ps = rect().scale;
+        view.x = drag.vx + (e.clientX - drag.sx) / ps;
+        view.y = drag.vy + (e.clientY - drag.sy) / ps;
         applyView();
       } else if (drag.type === 'link') {
         drag.wx = w[0]; drag.wy = w[1];
@@ -607,6 +894,7 @@
       }
     }
     function onUp(e) {
+      if (!editMode) { drag = null; return; }
       if (!drag) return;
       var d = drag; drag = null;
       if (d.type === 'link') {
@@ -614,38 +902,24 @@
         var target = nodeAt(data, w[0], w[1], d.from);
         if (target) addEdge(d.from, target.id);
         render();
-      } else if ((d.type === 'move' || d.type === 'resize') && d.moved) {
+      } else if ((d.type === 'move' || d.type === 'resize' || d.type === 'cpoint') && d.moved) {
         autosave();
       }
     }
-    function onDbl(e) {
-      var t = e.target;
-      var nodeG = t.closest ? t.closest('[data-nid]') : null;
-      var edgeG = t.closest ? t.closest('[data-eid]') : null;
-      if (nodeG) {
-        var n = byId(data, nodeG.getAttribute('data-nid'));
-        if (n) editNode(n);
-      } else if (edgeG) {
-        var ed = null;
-        data.edges.forEach(function (x) { if (x.id === edgeG.getAttribute('data-eid')) ed = x; });
-        if (ed) editEdge(ed);
-      } else {
-        var w = world(e);
-        addNode(w[0], w[1]);
-      }
-    }
     function onWheel(e) {
+      if (!editMode || isChart) return;
       e.preventDefault();
       var r = rect();
-      zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - r.left, e.clientY - r.top);
+      zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, (e.clientX - r.left) / r.scale, (e.clientY - r.top) / r.scale);
     }
     function onKey(e) {
-      if (editor) return;
+      if (editor || !editMode) return;
       var meta = e.ctrlKey || e.metaKey;
       if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
       if (meta && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
       if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
       if (e.key === 'Escape') { connectFrom = null; selection = null; render(); return; }
+      if (e.key === ' ') { e.preventDefault(); return; } // 编辑态空格不滚动页面/不触发容器翻页
       if (selection && selection.type === 'node' && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].indexOf(e.key) >= 0) {
         var n = byId(data, selection.id);
         if (!n) return;
@@ -664,14 +938,35 @@
     svg.addEventListener('pointermove', onMove);
     svg.addEventListener('pointerup', onUp);
     svg.addEventListener('pointercancel', onUp);
-    svg.addEventListener('dblclick', onDbl);
     svg.addEventListener('wheel', onWheel, { passive: false });
     svg.addEventListener('keydown', onKey);
+    svg.addEventListener('pointerleave', hideTip);
+    window.addEventListener('resize', scheduleRender);
     window.addEventListener('beforeunload', function () { clearTimeout(saveTimer); persist(); });
+
+    // 编辑态屏蔽容器（PPT deck 等）的全局手势：翻页键盘/滚轮/滑动/点击。
+    // 冒泡阶段在 root 拦截：自身 svg/bar/fab 监听先执行，document/window 上的容器监听不再收到。
+    function shield(e) { if (editMode && root.contains(e.target)) e.stopPropagation(); }
+    ['keydown', 'click', 'dblclick', 'wheel', 'pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove'].forEach(function (t) {
+      root.addEventListener(t, shield);
+    });
+
+    // 隐藏幻灯片（display:none）挂载时尺寸为 0：首次可见时补 fit/render；打印前重排
+    if (typeof IntersectionObserver === 'function') {
+      new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (!en.isIntersecting) return;
+          if (!isChart && !fitted) fit();
+          scheduleRender();
+        });
+      }, { threshold: 0.05 }).observe(root);
+    }
+    window.addEventListener('beforeprint', function () { if (!isChart) fit(); scheduleRender(); });
+    window.addEventListener('afterprint', scheduleRender);
 
     // ── 导出 ──
     function exportPng() {
-      var bb = bbox(data);
+      var bb = isChart ? { x: 0, y: 0, w: rect().width, h: rect().height } : bbox(data);
       if (!bb) { toast('画布为空，先添加节点'); return; }
       var pad = 40;
       var cloneSvg = svg.cloneNode(true);
@@ -716,6 +1011,26 @@
       reader.onload = function () {
         try {
           var incoming = JSON.parse(String(reader.result));
+          var wantChart = incoming.kind === 'chart';
+          if (wantChart !== isChart) { toast('导入失败：数据类型不匹配（流程图/趋势图）'); return; }
+          if (isChart) {
+            if (!Array.isArray(incoming.labels) || !Array.isArray(incoming.series)) throw new Error('bad');
+            pushUndo();
+            data.labels = incoming.labels;
+            data.series = incoming.series;
+            data.series.forEach(function (s, si) {
+              if (!Array.isArray(s.values)) s.values = [];
+              if (!s.name) s.name = '系列' + (si + 1);
+              if (!s.color) s.color = CHART_COLORS[si % CHART_COLORS.length];
+              while (s.values.length < data.labels.length) s.values.push(0);
+            });
+            if (incoming.area != null) data.area = !!incoming.area;
+            if (incoming.yUnit != null) data.yUnit = incoming.yUnit;
+            selection = null;
+            mutated();
+            toast('已导入 JSON');
+            return;
+          }
           if (!Array.isArray(incoming.nodes) || !Array.isArray(incoming.edges)) throw new Error('bad');
           pushUndo();
           data.nodes = incoming.nodes;
@@ -761,6 +1076,20 @@
       var act = btn.getAttribute('data-act');
       var r = rect();
       if (act === 'add') addNode((r.width / 2 - view.x) / view.k + (Math.random() * 40 - 20), (r.height / 2 - view.y) / view.k + (Math.random() * 40 - 20));
+      else if (act === 'addpoint') {
+        pushUndo();
+        data.labels.push('点' + (data.labels.length + 1));
+        data.series.forEach(function (s) { s.values.push(s.values.length ? s.values[s.values.length - 1] : 0); });
+        selection = { type: 'xlabel', i: data.labels.length - 1 };
+        mutated();
+      }
+      else if (act === 'addseries') {
+        pushUndo();
+        data.series.push({ name: '系列' + (data.series.length + 1), color: CHART_COLORS[data.series.length % CHART_COLORS.length], values: data.labels.map(function () { return 0; }) });
+        selection = { type: 'series', s: data.series.length - 1 };
+        mutated();
+      }
+      else if (act === 'done') setEditMode(false);
       else if (act === 'connect') { connectMode = !connectMode; connectFrom = null; render(); if (connectMode) toast('连线模式：依次点击起点和终点节点'); }
       else if (act === 'del') deleteSelection();
       else if (act === 'undo') undo();
@@ -786,8 +1115,8 @@
     Object.defineProperty(inst, 'data', { get: function () { return data; } });
     registry.push(inst);
 
-    fit();
-    render();
+    if (!isChart) fit();
+    setEditMode(false);
     if (restored) {
       statusEl.textContent = '';
       var msg = document.createElement('span');
@@ -808,6 +1137,10 @@
   }
 
   function mountAll() {
+    // 文档被原地重写（document.open/write）后旧实例指向已脱离节点：先清理再挂载
+    for (var j = registry.length - 1; j >= 0; j--) {
+      if (!registry[j].scriptEl.isConnected) registry.splice(j, 1);
+    }
     if (!document.getElementById('fc-style')) {
       var style = document.createElement('style');
       style.id = 'fc-style';
@@ -823,11 +1156,16 @@
   }
 
   window.FlowCanvas = {
-    version: 1,
+    version: 2,
     mountAll: mountAll,
     instances: registry,
     saveHtml: buildSavedHtml
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountAll);
   else mountAll();
+  // document.open/write 原地重写后：内联脚本可能不再执行、window 监听被清空，
+  // 但定时器与闭包仍在——检测到实例脱离文档时自动重挂载（对正常页面无副作用）
+  setInterval(function () {
+    if (registry.length && registry[0].scriptEl && !registry[0].scriptEl.isConnected) mountAll();
+  }, 1200);
 })();

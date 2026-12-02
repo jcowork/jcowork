@@ -102,11 +102,12 @@ After producing the outline, **immediately and automatically** output a complete
   - Two-column: side-by-side divs
   - Data/Chart: placeholder `<div class="chart-placeholder">` with chart description text
   - Q&A / Thank You: centered large text
+- **Diagrams & charts**: when the 流程图画板 (flow_canvas) skill is enabled, render every architecture/flow/trend chart as its canvas JSON block (`data-flow-canvas`) plus the single inline canvas script, following that skill's deck rules; never hand-roll static SVG chart scripts and never hide the canvas toolbar via CSS
 - **Speaker notes**: hidden by default; toggle with `N` key, shown as a bottom overlay panel
 - **Print/export hint**: include a `<style media="print">` block that shows one slide per page
 - **Action buttons** (fixed top-right corner, always visible):
-  - **Download button**: labeled "Download HTML"; on click, creates a Blob from the page's full outerHTML and triggers a download as `presentation.html`
-  - **Copy button**: labeled "Copy HTML"; on click, copies the page's full outerHTML to clipboard; briefly changes label to "Copied!" for 2 seconds then reverts
+  - **Download button**: labeled "Download HTML"; on click, creates a Blob from the page's full outerHTML and triggers a download as `presentation.html`. **If the deck embeds flow-canvas blocks (`data-flow-canvas`), serialize with `window.FlowCanvas.saveHtml()` instead of raw outerHTML** — it prepends the doctype, writes edited diagram data back into the JSON blocks and strips runtime canvas DOM
+  - **Copy button**: labeled "Copy HTML"; on click, copies the page's HTML to clipboard using the same serialization rule as Download (FlowCanvas.saveHtml() when canvas blocks exist); briefly changes label to "Copied!" for 2 seconds then reverts
   - Style: small semi-transparent dark pills with white text, `position: fixed; top: 16px; right: 16px; z-index: 9999`, hover opacity change
 
 ### HTML Output
@@ -401,20 +402,20 @@ When creating an HTML document, follow this structure:
     BuiltinSkill {
         id: "builtin:flow_canvas",
         name: "流程图画板",
-        description: "生成的 HTML 文档中的流程图自带可编辑画板：拖拽节点、双击改文字、增删连线、撤销重做，修改可保存回 HTML 文件。",
+        description: "HTML 文档中的架构图/流程图/趋势图默认用画板绘制：只读展示，悬停图右上角点「编辑」后可拖拽修改并保存回 HTML 文件。",
         hidden: false,
-        content: concat!(r#"## Skill: 流程图画板 — Editable Flowchart Canvas
+        content: concat!(r##"## Skill: 流程图画板 — Editable Flowchart & Trend Canvas
 
-启用本技能后，你生成的**任何 HTML 文档中的流程图 / 架构图 / 框图 / 步骤图**都必须用下方的「可编辑画板」渲染，让用户可以直接在网页里手动修改并保存，**禁止**再手写静态 div/SVG 流程图。
+启用本技能后，你生成的 HTML 文档中**所有图——架构图、流程图、框图、步骤图、趋势图（折线/面积图）等——默认都用下方的「画板」绘制**，**禁止**手写静态 div/SVG 图。画板**默认只读展示**（不显示工具栏和提示条）；鼠标悬停到图上时右上角出现「编辑」按钮，点击后才显示编辑选项、才能修改；点「完成」回到只读。
 
 ### 工作流程
-1. 先把图建模成 JSON 数据（节点 nodes + 连线 edges），见下方数据格式。
+1. 先判断图的类型：结构/流程类（架构、流程、框图）建模为 nodes+edges；趋势/对比类（随时间变化、多系列对比）建模为 kind=chart 的 labels+series。
 2. 在 HTML 中每张图放一个数据块：
    `<script type="application/json" data-flow-canvas data-id="唯一id" data-title="图标题" data-height="560">{…JSON…}</script>`
 3. 在 `</body>` 前把本技能末尾的「画板脚本」**整份原样内联**到一个 `<script>…</script>` 标签里。每份文档只内联一次，多张图共用；画板会自动在每个数据块后挂载编辑器。
 4. 文档其余部分（标题、正文、表格等）照常撰写，画板只负责图。
 
-### 数据格式
+### 流程图数据格式（nodes + edges）
 ```json
 {
   "title": "订单退款流程",
@@ -434,16 +435,44 @@ When creating an HTML document, follow this structure:
 - 坐标：x/y 是节点左上角，单位 px。布局建议：纵向流程上下间距 100–130，横向分支左右间距 220–260；判断节点用 diamond 且分支边必须带 label；节点文字逐字保留用户内容，可用 \n 换行。
 - 初始坐标认真排布，保证打开即美观；`data-height` 按图高度设置（默认 520）。
 
+### 趋势图数据格式（kind = chart）
+```json
+{
+  "kind": "chart",
+  "title": "月度活跃用户趋势",
+  "yUnit": "万",
+  "area": true,
+  "labels": ["1月", "2月", "3月", "4月", "5月", "6月"],
+  "series": [
+    { "name": "活跃用户", "color": "#2563eb", "values": [12, 18, 15, 26, 31, 40] },
+    { "name": "付费用户", "color": "#f59e0b", "values": [3, 4, 6, 9, 12, 17] }
+  ]
+}
+```
+- `labels` 与每个 `series.values` 长度必须一致；`color` 可省略（自动取八色调色板）；`area: true` 加面积填充；`yUnit` 是 y 轴单位。
+- 数据必须来自用户提供的真实数字，不得编造；用户没给数据时先询问或明确标注为示例。
+- 编辑模式下可拖拽数据点改值、双击改数值/轴标签/系列名、增删数据点与系列；只读模式悬停数据点显示数值提示。
+
+### 两种载体格式：普通文档 与 PPT 演示（都必须正确支持）
+- **普通文档**：数据块放在正文流中，`data-height` 取 420–620；脚本在 `</body>` 前内联一次。
+- **PPT/演示稿（含 write_ppt 产出）**：数据块放在对应幻灯片容器内。画板已自动适配幻灯片整体缩放（transform:scale）与隐藏/显示（display:none / opacity / visibility）：隐藏页首次显示时自动补 fit 与渲染，编辑态自动屏蔽区域内键盘/滚轮/指针/触摸事件以免误翻页，均无需你额外处理。
+- **禁止**写任何覆盖 `.fc-` 前缀样式的 CSS（尤其 `.fc-bar`/`.fc-hint`/`.fc-fab` 的 display），**禁止**自实现「演示态隐藏工具条」、全局编辑开关（如 E 键）之类机制——只读/悬停编辑/工具栏显隐已内置，额外实现只会破坏它。
+- deck 的翻页键盘/滚轮/滑动监听用冒泡阶段，并在「输入控件内」或「任一画板处于编辑态」时直接返回（与焦点位置无关；只读态正常翻页）：`var t=e.target; if(t&&/INPUT|TEXTAREA|SELECT/.test(t.tagName||''))return; if(document.querySelector('.fc-root.fc-editing'))return;`
+- 幻灯片内画板尺寸：`data-height` = 页高减去标题/脚注区（如 720 页 → 420–520）；节点布局 bbox 宽高比应接近画布宽高比（fit 缩放下限 0.25，画布太扁而图太高会把文字缩到不可读）。PPT 中趋势图同样用 kind=chart 画板，禁止手写 SVG 图表脚本。
+- deck 若带「Download HTML / Copy HTML」按钮：文档含 `data-flow-canvas` 时必须用 `window.FlowCanvas.saveHtml()` 序列化（含 doctype、最新编辑数据、清理运行时 DOM），不得用裸 outerHTML。
+- 幻灯片由 JS 动态插入时：插入完成后调用一次 `window.FlowCanvas.mountAll()` 挂载新数据块。
+- 打印/导出 PDF：画板会在 beforeprint 自动重排；deck 的打印 CSS 不得隐藏 `.fc-root` 或将其高度置 0。
+
 ### 硬性规则
 - 画板脚本**一字不改、不精简、不重实现**，整份复制进 `<script>` 标签；不得外链（文档必须单文件自包含）。
 - 多个图时 `data-id` 必须互不相同。
 - 修改已有画板文档时：先 file_read，只更新对应 JSON 数据块，脚本保持原样；不要破坏用户已保存的编辑（数据块里的 rev/savedAt 字段保留或递增）。
 - 用户在网页里点「保存」：在系统文档预览中会直接写回工作区文件；独立打开时下载更新后的 HTML。用户把导出的 JSON 发给你时，将其合并进数据块后 file_write 回工作区。
-- 交付时告知用户：图可拖拽节点、双击改文字、从节点圆点拖出连线、Ctrl+Z 撤销，修改会自动暂存并可点「保存」持久化。
+- 交付时告知用户：图默认只读；鼠标悬停图右上角点「编辑」进入编辑（拖节点/双击改文字/拖数据点改值），点「完成」回只读；修改自动暂存，点「保存」持久化。
 
 ### 画板脚本（原样复制到 <script> 标签内，勿做任何修改）
 ```js
-"#, include_str!("../assets/flow_canvas.js"), "```\n"),
+"##, include_str!("../assets/flow_canvas.js"), "```\n"),
     },
     BuiltinSkill {
         id: "builtin:image_to_html",

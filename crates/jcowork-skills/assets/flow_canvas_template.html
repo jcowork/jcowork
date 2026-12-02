@@ -9,15 +9,39 @@
     h1 { color: #0f172a; font-size: 26px; }
     h2 { color: #1e3a8a; font-size: 18px; margin-top: 36px; }
     p.note { font-size: 13px; color: #64748b; }
+    /* ── 示例四：PPT deck 参考实现（作用域 fcd-，不触碰任何 .fc- 样式）── */
+    .fcd-wrap { position: relative; margin: 18px 0; overflow: hidden; border-radius: 14px; box-shadow: 0 10px 34px rgba(2, 8, 20, .35); }
+    .fcd-stage { position: absolute; left: 50%; margin-left: -480px; top: 0; width: 960px; height: 540px; transform-origin: top center; background: #0d1117; color: #e6edf3; font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+    .fcd-slide { display: none; position: absolute; inset: 0; padding: 34px 48px 40px; flex-direction: column; background: radial-gradient(1200px 500px at 85% -10%, rgba(0, 191, 255, .12), transparent 60%), #0d1117; }
+    .fcd-slide.on { display: flex; }
+    .fcd-slide h3 { margin: 0 0 4px; font-size: 26px; letter-spacing: -.4px; color: #fff; }
+    .fcd-slide h3 em { font-style: normal; color: #00bfff; }
+    .fcd-kick { font-size: 10.5px; letter-spacing: .22em; color: #00bfff; font-weight: 700; margin-bottom: 8px; }
+    .fcd-sub { font-size: 12.5px; color: #8b98a5; margin: 0 0 12px; }
+    .fcd-cover { justify-content: center; align-items: flex-start; }
+    .fcd-cover h3 { font-size: 42px; line-height: 1.2; }
+    .fcd-cover .fcd-sub { font-size: 15px; max-width: 640px; }
+    .fcd-tags { display: flex; gap: 8px; margin-top: 18px; }
+    .fcd-tags span { font-size: 11px; padding: 5px 12px; border-radius: 999px; border: 1px solid #1f3350; background: rgba(0, 191, 255, .07); color: #9fd8ff; }
+    .fcd-foot { margin-top: auto; padding-top: 10px; border-top: 1px solid #16233a; display: flex; justify-content: space-between; font-size: 10.5px; color: #5c6b7a; }
+    .fcd-hud { position: absolute; right: 14px; bottom: 10px; display: flex; align-items: center; gap: 8px; z-index: 40; font-size: 11.5px; color: #7f8ea3; font-variant-numeric: tabular-nums; }
+    .fcd-hud button { width: 26px; height: 26px; border-radius: 7px; border: 1px solid #2a3a5e; background: rgba(20, 32, 56, .92); color: #cfe0ff; cursor: pointer; font-size: 13px; line-height: 1; }
+    .fcd-hud button:hover { background: #1d4ed8; border-color: #3b82f6; }
+    .fcd-dl { position: absolute; left: 14px; bottom: 10px; z-index: 40; font-size: 11px; padding: 6px 12px; border-radius: 999px; border: 1px solid #2a3a5e; background: rgba(20, 32, 56, .92); color: #cfe0ff; cursor: pointer; }
+    .fcd-dl:hover { background: #1d4ed8; }
+    .fcd-pbar { position: absolute; left: 0; bottom: 0; height: 3px; background: linear-gradient(90deg, #00bfff, #00e5ff); z-index: 41; transition: width .25s; }
+    @media print { .fcd-wrap { height: auto !important; overflow: visible; box-shadow: none; } .fcd-stage { position: static; margin: 0; transform: none !important; width: 960px; height: auto; } .fcd-slide { display: flex !important; position: relative; height: 540px; page-break-after: always; } .fcd-hud, .fcd-dl, .fcd-pbar { display: none; } }
   </style>
 </head>
 <body>
   <h1>流程图画板 · 参考模板</h1>
   <p class="note">
     本文件演示「流程图画板」技能的标准用法：每张图一个 JSON 数据块，文档末尾内联一次画板脚本。
+    画板默认只读展示（无工具栏/提示）；鼠标悬停到图上，右上角出现「编辑」，点击后才进入编辑模式，点「完成」回只读。
     生成的正式文档必须把 <code>flow_canvas.js</code> 的完整内容原样内联到
     <code>&lt;script&gt;…&lt;/script&gt;</code> 中（本模板为了便于维护使用外链，仅供本地预览）。
-    图支持：拖拽节点、双击改文字、增删节点/连线、撤销重做、缩放平移、保存 HTML、导出 PNG/JSON。
+    流程图支持：拖拽节点、双击改文字、增删节点/连线、撤销重做、缩放平移；趋势图支持：拖点改值、增删数据点/系列；
+    两者均可保存 HTML、导出 PNG/JSON。
   </p>
 
   <h2>示例一：订单退款流程</h2>
@@ -65,7 +89,142 @@
   }
   </script>
 
+  <h2>示例三：趋势图（kind=chart，同一文档混合多图）</h2>
+  <script type="application/json" data-flow-canvas data-id="mau-trend" data-title="月度活跃用户趋势" data-height="380">
+  {
+    "kind": "chart",
+    "title": "月度活跃用户趋势",
+    "yUnit": "万",
+    "area": true,
+    "labels": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
+    "series": [
+      { "name": "活跃用户", "color": "#2563eb", "values": [12, 18, 15, 26, 31, 40, 38, 45, 52, 61, 58, 72] },
+      { "name": "付费用户", "color": "#f59e0b", "values": [3, 4, 6, 9, 12, 17, 16, 21, 26, 30, 33, 41] }
+    ]
+  }
+  </script>
+
   <!-- 正式生成的文档中：此处必须原样内联 flow_canvas.js 的全部内容（单文件自包含，零外部依赖） -->
   <script src="flow_canvas.js"></script>
+
+  <h2>示例四：PPT 演示格式（缩放 + 隐藏页 + 守卫翻页 + saveHtml 下载）</h2>
+  <p class="note">
+    deck 参考实现：幻灯片 display:none 切换、舞台 transform:scale 自适应——画板均自动适配（隐藏页首显自动 fit）。
+    注意：不写任何覆盖 <code>.fc-</code> 的 CSS；翻页监听跳过 <code>.fc-root</code> 内的事件；
+    下载按钮用 <code>window.FlowCanvas.saveHtml()</code> 序列化（含 doctype 与最新编辑数据）。
+  </p>
+  <div class="fcd-wrap" id="fcdWrap">
+    <div class="fcd-stage" id="fcdStage">
+      <section class="fcd-slide fcd-cover on">
+        <div class="fcd-kick">DEMO DECK · 画板集成参考</div>
+        <h3>智能座舱 <em>AI 趋势</em> 演示</h3>
+        <p class="fcd-sub">幻灯片内的架构图与趋势图同样使用画板：默认只读，悬停右上角「编辑」进入编辑，点「完成」回只读。</p>
+        <div class="fcd-tags"><span>← / → 翻页</span><span>悬停图 → 编辑</span><span>保存写回 HTML</span></div>
+        <div class="fcd-foot"><span>flow_canvas · deck reference</span><span class="fcd-pg"></span></div>
+      </section>
+      <section class="fcd-slide">
+        <div class="fcd-kick">01 · 架构</div>
+        <h3>座舱 Agent <em>目标架构</em></h3>
+        <p class="fcd-sub">数据块放在幻灯片容器内；data-height 按页内剩余高度设置。</p>
+        <script type="application/json" data-flow-canvas data-id="deck-demo-arch" data-title="座舱 Agent 目标架构" data-height="300">
+        {
+          "title": "座舱 Agent 目标架构",
+          "nodes": [
+            { "id": "ui",    "label": "座舱 HMI",     "shape": "rect",    "x": 40,  "y": 20,  "w": 150, "h": 56 },
+            { "id": "gw",    "label": "语音网关",     "shape": "rect",    "x": 260, "y": 20,  "w": 150, "h": 56 },
+            { "id": "agent", "label": "Agent 编排",   "shape": "rounded", "x": 480, "y": 20,  "w": 160, "h": 56 },
+            { "id": "llm",   "label": "LLM",          "shape": "ellipse", "x": 720, "y": 20,  "w": 140, "h": 52 },
+            { "id": "cache", "label": "场景记忆",     "shape": "para",    "x": 480, "y": 150, "w": 160, "h": 52 },
+            { "id": "db",    "label": "知识库",       "shape": "para",    "x": 720, "y": 150, "w": 140, "h": 52 }
+          ],
+          "edges": [
+            { "id": "d1", "from": "ui",    "to": "gw",    "label": "音频流" },
+            { "id": "d2", "from": "gw",    "to": "agent", "label": "ASR 文本" },
+            { "id": "d3", "from": "agent", "to": "llm" },
+            { "id": "d4", "from": "agent", "to": "cache", "dashed": true },
+            { "id": "d5", "from": "agent", "to": "db",    "label": "检索" }
+          ]
+        }
+        </script>
+        <div class="fcd-foot"><span>flow_canvas · deck reference</span><span class="fcd-pg"></span></div>
+      </section>
+      <section class="fcd-slide">
+        <div class="fcd-kick">02 · 趋势</div>
+        <h3>月度 <em>活跃用户</em> 趋势</h3>
+        <p class="fcd-sub">PPT 中趋势图同样用 kind=chart 画板，禁止手写 SVG 图表脚本。</p>
+        <script type="application/json" data-flow-canvas data-id="deck-demo-trend" data-title="月度活跃用户趋势" data-height="300">
+        {
+          "kind": "chart",
+          "title": "月度活跃用户趋势",
+          "yUnit": "万",
+          "area": true,
+          "labels": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月"],
+          "series": [
+            { "name": "活跃用户", "color": "#00bfff", "values": [12, 18, 15, 26, 31, 40, 38, 45] },
+            { "name": "付费用户", "color": "#f59e0b", "values": [3, 4, 6, 9, 12, 17, 16, 21] }
+          ]
+        }
+        </script>
+        <div class="fcd-foot"><span>flow_canvas · deck reference</span><span class="fcd-pg"></span></div>
+      </section>
+      <section class="fcd-slide fcd-cover">
+        <div class="fcd-kick">THANKS</div>
+        <h3>谢谢 · <em>Q&amp;A</em></h3>
+        <p class="fcd-sub">编辑任意一页的图后点「保存」，或在左下角下载整份更新后的 HTML。</p>
+        <div class="fcd-foot"><span>flow_canvas · deck reference</span><span class="fcd-pg"></span></div>
+      </section>
+      <button class="fcd-dl" id="fcdDl" type="button">Download HTML</button>
+      <div class="fcd-hud">
+        <button id="fcdPrev" type="button" title="上一页">‹</button>
+        <span id="fcdCounter">1 / 4</span>
+        <button id="fcdNext" type="button" title="下一页">›</button>
+      </div>
+      <div class="fcd-pbar" id="fcdPbar"></div>
+    </div>
+  </div>
+  <script>
+  (function () {
+    var stage = document.getElementById('fcdStage'), wrap = document.getElementById('fcdWrap');
+    var slides = [].slice.call(stage.querySelectorAll('.fcd-slide'));
+    var counter = document.getElementById('fcdCounter'), pbar = document.getElementById('fcdPbar');
+    var i = 0;
+    slides.forEach(function (s, k) { var pg = s.querySelector('.fcd-pg'); if (pg) pg.textContent = (k + 1) + ' / ' + slides.length; });
+    function go(n) {
+      i = Math.max(0, Math.min(slides.length - 1, n));
+      slides.forEach(function (s, k) { s.classList.toggle('on', k === i); });
+      counter.textContent = (i + 1) + ' / ' + slides.length;
+      pbar.style.width = ((i + 1) / slides.length * 100) + '%';
+    }
+    function fitStage() {
+      var s = Math.min(1, wrap.clientWidth / 960);
+      stage.style.transform = 'scale(' + s + ')';
+      wrap.style.height = (540 * s) + 'px';
+    }
+    // 翻页守卫：输入控件内、或任一画板处于编辑态时不翻页（与焦点位置无关）
+    document.addEventListener('keydown', function (e) {
+      var t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      if (document.querySelector('.fc-root.fc-editing')) return;
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); go(i + 1); }
+      else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); go(i - 1); }
+      else if (e.key === 'Home') { e.preventDefault(); go(0); }
+      else if (e.key === 'End') { e.preventDefault(); go(slides.length - 1); }
+    });
+    document.getElementById('fcdPrev').addEventListener('click', function () { go(i - 1); });
+    document.getElementById('fcdNext').addEventListener('click', function () { go(i + 1); });
+    // 含画板时必须用 saveHtml 序列化：doctype + 最新编辑数据 + 清理运行时 DOM
+    document.getElementById('fcdDl').addEventListener('click', function () {
+      var html = (window.FlowCanvas && window.FlowCanvas.saveHtml) ? window.FlowCanvas.saveHtml() : '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+      a.download = 'presentation.html';
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+    });
+    window.addEventListener('resize', fitStage);
+    fitStage();
+    go(0);
+  })();
+  </script>
 </body>
 </html>
