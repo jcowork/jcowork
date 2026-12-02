@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useT, useLang } from '../i18n';
 import ProviderManager from './ProviderManager';
 import PhoneCodeFields from './PhoneCode';
@@ -63,6 +63,34 @@ interface SettingsProps {
   token: string;
 }
 
+/** Decode a recorded blob and resample to 16 kHz s16le base64 — the exact
+ * format the sidecar's /embed (and thus the enrollment API) expects. */
+async function blobTo16kB64(blob: Blob): Promise<string> {
+  const ac = new AudioContext();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await ac.decodeAudioData(await blob.arrayBuffer());
+  } finally {
+    void ac.close();
+  }
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * 16000)), 16000);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const f32 = (await off.startRendering()).getChannelData(0);
+  const i16 = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) {
+    i16[i] = Math.max(-32768, Math.min(32767, Math.round(f32[i] * 32767)));
+  }
+  const bytes = new Uint8Array(i16.buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
 export default function Settings({ onClose, userId, token }: SettingsProps) {
   const t = useT();
   const { lang, setLang } = useLang();
@@ -97,6 +125,14 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'saved' | 'error'>('idle');
   const [voiceError, setVoiceError] = useState('');
+
+  // A4 voiceprint enrollment (all users; the gate applies to local ASR only)
+  const [vpInfo, setVpInfo] = useState<{ enrolled: boolean; created_at?: string } | null>(null);
+  const [vpRec, setVpRec] = useState<{ index: number; left: number } | null>(null);
+  const [vpBusy, setVpBusy] = useState(false);
+  const [vpError, setVpError] = useState('');
+  const [vpNotice, setVpNotice] = useState('');
+  const vpCancelRef = useRef(false);
 
   // Account profile (display name + bound phone number / email)
   const [profileName, setProfileName] = useState('');
@@ -408,6 +444,22 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
       .catch(() => setVoiceLoading(false));
   }, [isAdmin, token]);
 
+  // Voiceprint enrollment status (every user). A failed load simply leaves
+  // the card in its neutral state — enrollment is optional.
+  useEffect(() => {
+    fetch('/api/voice/voiceprint', { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d) setVpInfo(d); })
+      .catch(() => {});
+  }, [token]);
+
+  // Auto-dismiss the voiceprint success banner.
+  useEffect(() => {
+    if (!vpNotice) return;
+    const handle = setTimeout(() => setVpNotice(''), 3000);
+    return () => clearTimeout(handle);
+  }, [vpNotice]);
+
   // Auto-dismiss the success banner
   useEffect(() => {
     if (!profileNotice) return;
@@ -422,6 +474,90 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
     const handle = setTimeout(() => setPhoneCountdown(c => c - 1), 1000);
     return () => clearTimeout(handle);
   }, [phoneCountdown]);
+
+  // Record 3 × ~5 s samples (same capture constraints as the call channel),
+  // resample each to 16 kHz PCM and enroll them in one POST. Cancel stops
+  // between samples and releases the mic without uploading anything.
+  const enrollVoiceprint = async () => {
+    setVpError('');
+    setVpNotice('');
+    vpCancelRef.current = false;
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch {
+      setVpError(t('vpMicDenied'));
+      return;
+    }
+    const blobs: Blob[] = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        if (vpCancelRef.current) break;
+        setVpRec({ index: i, left: 5 });
+        const rec = new MediaRecorder(stream);
+        const chunks: Blob[] = [];
+        rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+        const stopped = new Promise<void>(res => { rec.onstop = () => res(); });
+        rec.start();
+        for (let s = 5; s > 0; s--) {
+          await new Promise(r => setTimeout(r, 1000));
+          if (vpCancelRef.current) break;
+          setVpRec({ index: i, left: s - 1 });
+        }
+        rec.stop();
+        await stopped;
+        if (vpCancelRef.current) break;
+        blobs.push(new Blob(chunks, { type: rec.mimeType || 'audio/webm' }));
+      }
+    } finally {
+      stream.getTracks().forEach(tr => tr.stop());
+      setVpRec(null);
+    }
+    if (vpCancelRef.current || blobs.length < 3) return;
+    setVpBusy(true);
+    try {
+      const samples = await Promise.all(blobs.map(blobTo16kB64));
+      const res = await fetch('/api/voice/voiceprint', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ samples }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.enrolled) {
+        setVpInfo(data);
+        setVpNotice(t('vpEnrollOk'));
+      } else {
+        setVpError(data?.error ? `${t('vpFailed')}: ${data.error}` : t('vpFailed'));
+      }
+    } catch {
+      setVpError(t('vpFailed'));
+    }
+    setVpBusy(false);
+  };
+
+  const deleteVoiceprint = async () => {
+    if (!window.confirm(t('vpConfirmDelete'))) return;
+    setVpError('');
+    setVpNotice('');
+    setVpBusy(true);
+    try {
+      const res = await fetch('/api/voice/voiceprint', {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setVpInfo({ enrolled: false });
+        setVpNotice(t('vpDeleteOk'));
+      } else {
+        setVpError(t('vpFailed'));
+      }
+    } catch {
+      setVpError(t('networkError'));
+    }
+    setVpBusy(false);
+  };
 
   const saveDisplayName = async () => {
     setProfileError('');
@@ -1360,6 +1496,81 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
           )}
         </div>
       )}
+
+      {/* Voiceprint enrollment (A4) — every user, gate applies to local ASR */}
+      <div style={{ ...cardStyle, marginTop: 16 }}>
+        <h3 style={{ fontSize: 16, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 20 }}>🔐</span> {t('vpSection')}
+          {vpInfo && (
+            <span style={{ ...tagStyle, background: vpInfo.enrolled ? '#23863622' : '#8b949e22', color: vpInfo.enrolled ? '#3fb950' : '#8b949e' }}>
+              {vpInfo.enrolled ? t('vpEnrolledTag') : t('vpNotEnrolled')}
+            </span>
+          )}
+        </h3>
+        <div style={{ color: '#888', fontSize: 13, lineHeight: 1.6, marginBottom: 12 }}>
+          {t('vpDesc')}
+        </div>
+        {vpError && (
+          <div style={{
+            padding: '8px 12px', marginBottom: 12, borderRadius: 6,
+            background: '#3a1f1f', border: '1px solid #e5393555', color: '#e57373', fontSize: 12,
+            display: 'flex', alignItems: 'center', gap: 8,
+          }}>
+            <span style={{ flex: 1 }}>{vpError}</span>
+            <button onClick={() => setVpError('')} style={{ background: 'none', border: 'none', color: '#e57373', cursor: 'pointer', fontSize: 13 }}>✕</button>
+          </div>
+        )}
+        {vpNotice && <div style={{ color: '#3fb950', fontSize: 13, marginBottom: 12 }}>{vpNotice}</div>}
+        {vpInfo?.enrolled && vpInfo.created_at && (
+          <div style={{ color: '#666', fontSize: 12, marginBottom: 12 }}>
+            {t('vpEnrolledAt')}{new Date(vpInfo.created_at).toLocaleString()}
+          </div>
+        )}
+        {vpRec ? (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, marginBottom: 8 }}>
+              <span style={{ color: '#f85149' }}>●</span>
+              {t('vpRecLabel')} {vpRec.index + 1}/3 · {vpRec.left}s
+            </div>
+            <div style={{ color: '#666', fontSize: 12, marginBottom: 12 }}>{t('vpRecHint')}</div>
+            <button
+              onClick={() => { vpCancelRef.current = true; }}
+              style={{
+                padding: '8px 16px', borderRadius: 8, border: '1px solid #444',
+                background: 'transparent', color: '#aaa', cursor: 'pointer', fontSize: 14,
+              }}
+            >
+              {t('vpCancel')}
+            </button>
+          </div>
+        ) : vpBusy ? (
+          <div style={{ color: '#888', fontSize: 13 }}>{t('vpUploading')}</div>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <button
+              onClick={enrollVoiceprint}
+              style={{
+                padding: '8px 20px', borderRadius: 8, border: 'none',
+                background: '#1f6feb', color: '#fff', cursor: 'pointer',
+                fontSize: 14, fontWeight: 500,
+              }}
+            >
+              {vpInfo?.enrolled ? t('vpReEnroll') : t('vpEnroll')}
+            </button>
+            {vpInfo?.enrolled && (
+              <button
+                onClick={deleteVoiceprint}
+                style={{
+                  padding: '8px 16px', borderRadius: 8, border: '1px solid #f87171',
+                  background: 'transparent', color: '#f87171', cursor: 'pointer', fontSize: 14,
+                }}
+              >
+                {t('vpDelete')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Language Section */}
       <div style={{ ...cardStyle, marginTop: 16 }}>

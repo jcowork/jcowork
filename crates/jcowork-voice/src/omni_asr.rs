@@ -24,8 +24,13 @@ pub enum AsrEvent {
     SpeechStopped,
     /// Streaming transcription preview: confirmed prefix + tentative suffix.
     TranscriptDelta { text: String, stash: String },
-    /// Final transcript of one utterance.
-    TranscriptCompleted { transcript: String },
+    /// Final transcript of one utterance. `speaker` carries the local
+    /// sidecar's voiceprint embedding when present; the cloud path has no
+    /// segment audio to embed, so it is always None there (gate fails open).
+    TranscriptCompleted {
+        transcript: String,
+        speaker: Option<Vec<f32>>,
+    },
     Error(String),
     /// The upstream connection closed.
     Closed,
@@ -124,6 +129,7 @@ impl OmniAsrClient {
                     "conversation.item.input_audio_transcription.completed" => {
                         Some(AsrEvent::TranscriptCompleted {
                             transcript: v["transcript"].as_str().unwrap_or("").to_string(),
+                            speaker: None,
                         })
                     }
                     "response.created" => {

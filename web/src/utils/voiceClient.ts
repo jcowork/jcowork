@@ -218,6 +218,12 @@ export class VoiceClient {
         this.cb.onAsrFinal?.(data.text ?? '');
         this.cb.onState?.('thinking');
         break;
+      case 'asr_ignored':
+        // Semantic gate dropped the utterance (mic noise / meaningless):
+        // clear the partial bubble and keep listening; no agent turn starts.
+        this.cb.onAsrPartial?.('');
+        this.cb.onState?.('listening');
+        break;
       case 'text_delta':
         this.cb.onTextDelta?.(data.content ?? '');
         break;

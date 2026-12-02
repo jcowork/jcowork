@@ -11,6 +11,13 @@
 //!
 //! Barge-in: `input_audio_buffer.speech_started` aborts the running agent
 //! task, drops the TTS connection and tells the client to flush playback.
+//!
+//! Semantic gate: before a final transcript starts an agent turn, a cheap
+//! heuristic, the owner-voiceprint cosine check (A4, local embeddings only)
+//! and a short LLM verdict decide whether the utterance is meaningful
+//! speech from the owner (not mic noise / ASR hallucination / bystanders).
+//! Rejected text is surfaced as `asr_ignored` and never reaches the agent.
+//! Fail-open: any gate error or timeout lets the utterance through.
 
 use axum::extract::ws::{Message, WebSocket};
 use base64::Engine;
@@ -147,6 +154,108 @@ async fn spoken_summary(
     writer.write(&entry).await;
 }
 
+/// Semantic-gate instruction: decide whether an ASR final is intentional,
+/// meaningful speech before it is allowed to start an agent turn.
+const GATE_SYSTEM_PROMPT: &str = "你是语音助手的输入把关器。用户对着麦克风说话，ASR 把音频转成文本。判断这句文本是否是用户有意说出、有意义的内容：完整的问题/请求/陈述，或对助手的简短指令（如“继续”“停”“好的”）都算有意义。麦克风杂音导致的识别幻觉、无意义语气词堆砌、无法理解的半截碎片判 NO。拿不准时判 YES。只输出 YES 或 NO，不要解释。";
+
+/// Cheap pre-filter for transcripts that are obviously not speech: only
+/// punctuation, or a couple of filler sounds ("嗯", "啊啊啊"). Everything
+/// else goes to the LLM verdict.
+fn obvious_noise(text: &str) -> bool {
+    const FILLERS: &[char] = &[
+        '嗯', '啊', '呃', '哦', '唔', '嘶', '唉', '哎', '呵', '哈', '嘿', '喂', '嘛', '噢',
+    ];
+    let core: Vec<char> = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !matches!(
+                    c,
+                    '，' | '。' | '？' | '！' | '、' | '…' | '·' | '～'
+                        | '“' | '”' | '‘' | '’' | '（' | '）' | '—' | '：' | '；'
+                )
+        })
+        .collect();
+    if core.is_empty() {
+        return true;
+    }
+    core.len() <= 3 && core.iter().all(|c| FILLERS.contains(c))
+}
+
+/// LLM decision model for the ASR final. Returns whether the utterance may
+/// proceed to the agent. Fail-open: only a completed, explicit "NO" rejects;
+/// timeouts, stream errors and unparsable verdicts all accept so a flaky
+/// model can never mute the user. The verdict is logged as an llm_request.
+async fn semantic_gate(
+    provider: std::sync::Arc<dyn LlmProvider>,
+    transcript: &str,
+    writer: std::sync::Arc<LogWriter>,
+    user_id: String,
+    model: String,
+) -> bool {
+    let start = Instant::now();
+    let messages = vec![
+        jcowork_llm::provider::ChatMessage {
+            role: "system".to_string(),
+            content: GATE_SYSTEM_PROMPT.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            images: None,
+        },
+        jcowork_llm::provider::ChatMessage {
+            role: "user".to_string(),
+            content: transcript.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            images: None,
+        },
+    ];
+    let mut verdict = String::new();
+    let mut completed = false;
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        provider.chat_stream(&messages, &[]),
+    )
+    .await
+    {
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(StreamChunk::Delta(t)) => {
+                    verdict.push_str(&t);
+                    if verdict.len() > 32 {
+                        break;
+                    }
+                }
+                Ok(StreamChunk::Done(_)) => {
+                    completed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    let upper = verdict.to_uppercase();
+    let first_word = upper
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|s| !s.is_empty());
+    let accept = !(completed && first_word == Some("NO"));
+    let entry = LogEntry::LlmRequest {
+        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        user_id,
+        provider: provider.name().to_string(),
+        model,
+        duration_ms: start.elapsed().as_millis() as u64,
+        input: build_llm_input(&[("system", GATE_SYSTEM_PROMPT), ("user", transcript)]),
+        output: build_llm_output(&verdict, 0, Vec::new(), None),
+    };
+    writer.write(&entry).await;
+    accept
+}
+
 /// Lazily (re)connect the per-reply TTS session. `force_local` pins the
 /// reconnect to the local sidecar after a cloud TTS session failed mid-call.
 #[allow(clippy::too_many_arguments)]
@@ -257,6 +366,19 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
 
     // ── Identity, skills and system prompt (same as the text chat) ──
     let call_epoch = Instant::now();
+    // Semantic gate on ASR finals; JCWORK_VOICE_SEMANTIC_GATE=off disables it.
+    let gate_enabled = !matches!(
+        std::env::var("JCWORK_VOICE_SEMANTIC_GATE").as_deref(),
+        Ok("off") | Ok("0") | Ok("false")
+    );
+    // Confirmed barge-in (default): a raw VAD edge no longer kills the TTS
+    // session — mic echo / bystander speech kept cutting replies before the
+    // first audio packet. The interruption lands only when an ASR final
+    // passes the gates. JCWORK_VOICE_BARGEIN=instant restores the old behavior.
+    let bargein_instant = matches!(
+        std::env::var("JCWORK_VOICE_BARGEIN").as_deref(),
+        Ok("instant")
+    );
     log_stage(&state, &user_id, &conv, call_epoch, "session_start", serde_json::json!({
         "model": model, "history_len": history.len(), "backend": voice_cfg.backend,
     }));
@@ -345,38 +467,128 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
                         send_ev(&mut ws_sender, serde_json::json!({"type": "voice_ready"})).await;
                     }
                     Some(AsrEvent::SpeechStarted) => {
-                        // Barge-in: abort any running reply and flush audio.
-                        let mut aborted = false;
-                        if let Some(task) = state.session_manager.get_task(&conv) {
-                            if task.abort() {
-                                aborted = true;
-                                task.emit(serde_json::json!({"type": "stopped"}).to_string());
+                        if bargein_instant {
+                            // Legacy barge-in: abort any running reply and flush
+                            // audio on the raw VAD edge.
+                            let mut aborted = false;
+                            if let Some(task) = state.session_manager.get_task(&conv) {
+                                if task.abort() {
+                                    aborted = true;
+                                    task.emit(serde_json::json!({"type": "stopped"}).to_string());
+                                }
                             }
+                            log_stage(&state, &user_id, &conv, call_epoch, "barge_in", serde_json::json!({
+                                "aborted_task": aborted,
+                            }));
+                            tts = None;
+                            tts_rx = None;
+                            if let Some(j) = spoken_join.take() {
+                                j.abort();
+                            }
+                            spoken_rx = None;
+                            reply_text.clear();
+                            segmenter = SpeechSegmenter::new();
+                            send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                            send_ev(&mut ws_sender, serde_json::json!({"type": "user_speaking"})).await;
+                        } else {
+                            // Confirmed mode: only note the candidate; playback
+                            // and the running reply survive until a final passes
+                            // the gates (see TranscriptCompleted).
+                            log_stage(&state, &user_id, &conv, call_epoch, "barge_in_candidate", serde_json::json!({}));
                         }
-                        log_stage(&state, &user_id, &conv, call_epoch, "barge_in", serde_json::json!({
-                            "aborted_task": aborted,
-                        }));
-                        tts = None;
-                        tts_rx = None;
-                        if let Some(j) = spoken_join.take() {
-                            j.abort();
-                        }
-                        spoken_rx = None;
-                        reply_text.clear();
-                        segmenter = SpeechSegmenter::new();
-                        send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
-                        send_ev(&mut ws_sender, serde_json::json!({"type": "user_speaking"})).await;
                     }
                     Some(AsrEvent::TranscriptDelta { text, stash }) => {
                         send_ev(&mut ws_sender, serde_json::json!({
                             "type": "asr_partial", "text": format!("{}{}", text, stash),
                         })).await;
                     }
-                    Some(AsrEvent::TranscriptCompleted { transcript }) => {
+                    Some(AsrEvent::TranscriptCompleted { transcript, speaker }) => {
                         let transcript = transcript.trim().to_string();
                         if transcript.is_empty() {
                             continue;
                         }
+                        let provider = {
+                            let router = state.llm_router.read().unwrap();
+                            router.get_provider(&model)
+                        };
+                        let provider = match provider {
+                            Ok(p) => p,
+                            Err(e) => {
+                                send_ev(&mut ws_sender, serde_json::json!({
+                                    "type": "error", "message": e.to_string(),
+                                })).await;
+                                continue;
+                            }
+                        };
+
+                        // Gates in cost order: heuristic noise → owner
+                        // voiceprint (local cosine, ~0 ms, saves the LLM call
+                        // on bystander speech) → LLM semantic verdict. Only
+                        // meaningful speech from the owner starts an agent
+                        // turn; every rejection is fail-open on gate errors.
+                        let gate_at = Instant::now();
+                        let mut decision: Option<(bool, &str, serde_json::Value)> = None;
+                        if gate_enabled && obvious_noise(&transcript) {
+                            decision = Some((false, "heuristic", serde_json::json!({})));
+                        }
+                        if decision.is_none() {
+                            if let Some(score) = crate::voiceprint::reject_score(
+                                &state.data_dir,
+                                &user_id,
+                                speaker.as_deref(),
+                                voice_cfg.voiceprint_threshold,
+                            )
+                            .await
+                            {
+                                decision = Some((false, "voiceprint", serde_json::json!({"score": score})));
+                            }
+                        }
+                        if decision.is_none() && gate_enabled {
+                            let ok = semantic_gate(
+                                provider.clone(),
+                                &transcript,
+                                state.log_writer.clone(),
+                                user_id.clone(),
+                                model.clone(),
+                            )
+                            .await;
+                            decision = Some((ok, "llm", serde_json::json!({})));
+                        }
+                        if let Some((accept, reason, extra)) = decision {
+                            let mut data = serde_json::json!({
+                                "decision": if accept { "accept" } else { "reject" },
+                                "reason": reason,
+                                "gate_ms": gate_at.elapsed().as_millis() as u64,
+                                "text": transcript,
+                            });
+                            if let (Some(obj), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+                                for (k, v) in extra {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                            log_stage(&state, &user_id, &conv, call_epoch, "asr_gate", data);
+                            if !accept {
+                                send_ev(&mut ws_sender, serde_json::json!({
+                                    "type": "asr_ignored", "text": transcript,
+                                })).await;
+                                continue;
+                            }
+                        }
+
+                        // Confirmed barge-in: the utterance passed every gate,
+                        // so NOW cut the previous reply (task abort happens
+                        // below) and flush client playback. Rejected finals
+                        // never reach this point — TTS keeps playing.
+                        if !bargein_instant {
+                            log_stage(&state, &user_id, &conv, call_epoch, "barge_in_confirmed", serde_json::json!({
+                                "text": transcript,
+                            }));
+                            tts = None;
+                            tts_rx = None;
+                            send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                            send_ev(&mut ws_sender, serde_json::json!({"type": "user_speaking"})).await;
+                        }
+
                         turn_seq += 1;
                         turn_epoch = Some(Instant::now());
                         first_text_logged = false;
@@ -410,21 +622,6 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
                             reasoning_content: None,
                             images: None,
                         });
-
-                        let provider = {
-                            let router = state.llm_router.read().unwrap();
-                            router.get_provider(&model)
-                        };
-                        let provider = match provider {
-                            Ok(p) => p,
-                            Err(e) => {
-                                history.pop();
-                                send_ev(&mut ws_sender, serde_json::json!({
-                                    "type": "error", "message": e.to_string(),
-                                })).await;
-                                continue;
-                            }
-                        };
 
                         let mut tools = agent_loop::filter_tools_by_skill(
                             &state.tool_registry.all_schemas(), &enabled_skill_ids,
@@ -891,5 +1088,78 @@ mod tests {
     async fn empty_rewrite_falls_back_to_verbatim_detail() {
         let got = collect_spoken("detailed reply", std::sync::Arc::new(EmptyProvider)).await;
         assert_eq!(got, "detailed reply");
+    }
+
+    /// Always answers NO — used to prove the gate rejects on an explicit verdict.
+    struct NoProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for NoProvider {
+        fn name(&self) -> &str {
+            "no"
+        }
+        async fn chat(
+            &self,
+            _: &[jcowork_llm::provider::ChatMessage],
+            _: &[ToolDefinition],
+        ) -> anyhow::Result<ChatResponse> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[jcowork_llm::provider::ChatMessage],
+            _: &[ToolDefinition],
+        ) -> anyhow::Result<ChatStream> {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamChunk::Delta("NO".to_string())),
+                Ok(StreamChunk::Done(Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                })),
+            ])))
+        }
+        fn context_length(&self) -> usize {
+            1000
+        }
+        fn with_model(&self, _: &str) -> std::sync::Arc<dyn LlmProvider> {
+            std::sync::Arc::new(NoProvider)
+        }
+    }
+
+    async fn gate_verdict(transcript: &str, provider: std::sync::Arc<dyn LlmProvider>) -> bool {
+        semantic_gate(
+            provider,
+            transcript,
+            std::sync::Arc::new(LogWriter::new_disabled()),
+            "u1".to_string(),
+            "mock:m".to_string(),
+        )
+        .await
+    }
+
+    #[test]
+    fn heuristic_rejects_fillers_and_punctuation_only() {
+        assert!(obvious_noise("嗯"));
+        assert!(obvious_noise("啊啊啊"));
+        assert!(obvious_noise("，。？！"));
+        assert!(obvious_noise("   "));
+        assert!(!obvious_noise("继续"));
+        assert!(!obvious_noise("好吧"));
+        assert!(!obvious_noise("你好，帮我查一下天气"));
+    }
+
+    #[tokio::test]
+    async fn gate_rejects_only_on_explicit_no() {
+        assert!(!gate_verdict("杂音碎片", std::sync::Arc::new(NoProvider)).await);
+    }
+
+    #[tokio::test]
+    async fn gate_accepts_meaningful_and_fails_open() {
+        // Mock verdict is not NO -> accept.
+        assert!(gate_verdict("帮我查天气", std::sync::Arc::new(MockLlmProvider::new())).await);
+        // Provider error / empty stream -> fail-open accept.
+        assert!(gate_verdict("帮我查天气", std::sync::Arc::new(FailingProvider)).await);
+        assert!(gate_verdict("帮我查天气", std::sync::Arc::new(EmptyProvider)).await);
     }
 }

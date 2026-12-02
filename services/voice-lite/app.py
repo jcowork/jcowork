@@ -27,16 +27,20 @@ Environment:
     VOICE_LITE_THREADS     (default 2, per model)
     VOICE_LITE_ASR         ("qwen" | "sherpa"; default auto: qwen when available)
     VOICE_LITE_TTS         ("qwen3" | "kokoro" | "melo"; default auto: qwen3 when available)
-    VOICE_LITE_TTS_VOICE   (MLX TTS voice pin: Qwen3 speaker or Kokoro pack name)
+    VOICE_LITE_TTS_VOICE   (voice pin; default: one fixed voice per backend for consistency)
+    VOICE_LITE_TTS_INSTRUCT (Qwen3-TTS style instruction; default: humorous young-girl tone)
+    VOICE_LITE_AEC         ("on" | "off"; default on: server-side echo cancellation)
 """
 
 import asyncio
+import base64
 import glob
 import json
 import logging
 import os
 import platform
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -45,6 +49,7 @@ import numpy as np
 import sherpa_onnx
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voice-lite")
@@ -65,12 +70,22 @@ QWEN_DIR = MODELS_DIR / "Qwen3-ASR-1.7B-5bit"
 KOKORO_DIR = MODELS_DIR / "Kokoro-82M-v1.1-zh-mlx"
 QWEN3_TTS_DIR = MODELS_DIR / "Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
 TTS_DIR = MODELS_DIR / "vits-melo-tts-zh_en"
+SPK_DIR = MODELS_DIR / "3dspeaker-campplus-zh"
 VAD_PATH = MODELS_DIR / "silero_vad.onnx"
 ASR_PREF = os.environ.get("VOICE_LITE_ASR", "auto").lower()
 TTS_PREF = os.environ.get("VOICE_LITE_TTS", "auto").lower()
 TTS_VOICE_PIN = os.environ.get("VOICE_LITE_TTS_VOICE", "").strip()
-# Speaker ids from the gateway map onto MLX TTS voices in this order.
-QWEN3_VOICES = ["Vivian", "Serena", "Uncle_Fu", "Dylan"]
+# Broadcast style is pinned to ONE voice: the gateway speaker id is ignored so
+# every sentence sounds like the same person. Vivian is the bright young female
+# preset; the instruct keeps her humorous/playful across sentences.
+QWEN3_VOICE = TTS_VOICE_PIN or "Vivian"
+QWEN3_INSTRUCT = os.environ.get(
+    "VOICE_LITE_TTS_INSTRUCT",
+    "用幽默俏皮的少女语气说话，语调活泼自然，带一点机智的调侃感，节奏轻快。",
+)
+# Lower than the model default 0.9: less prosody drift between sentences.
+QWEN3_TEMPERATURE = 0.6
+KOKORO_VOICE = TTS_VOICE_PIN or "zf_001"
 KOKORO_VOICES = ["zf_001", "zf_002", "zm_010", "zm_011"]
 
 TARGET_RATE = 24000  # gateway/browser contract: 24 kHz s16le mono
@@ -88,6 +103,263 @@ tts_lock = threading.Lock()  # OfflineTts.generate is not re-entrant
 # calls (partials skip when a job is in flight, finals queue behind it).
 mlx_lock = threading.Lock()
 asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-asr")
+# A4 voiceprint: CAM++ zh speaker embeddings. Optional — when the model is
+# absent or fails to load, finals simply carry no "spk" and the gateway
+# skips the voiceprint gate (fail-open).
+spk_extractor = None
+spk_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk-embed")
+
+# ── A1: server-side acoustic echo cancellation ─────────────────────────
+# The browser plays our TTS and the mic picks it back up; WKWebView's
+# built-in AEC is unreliable, so every VAD onset used to kill the reply
+# before its first audio packet. We own the TTS signal, so we keep a ring
+# buffer of what was sent, estimate the round-trip delay by FFT
+# cross-correlation, and subtract the aligned reference with an NLMS
+# adaptive filter BEFORE VAD/ASR. Double-talk freezes adaptation so a real
+# interruption is never cancelled away. VOICE_LITE_AEC=off disables it.
+AEC_ENABLED = os.environ.get("VOICE_LITE_AEC", "on").lower() not in ("off", "0", "false", "no")
+
+
+class EchoReference:
+    """Ring buffer of recently sent TTS, resampled to 16 kHz.
+
+    Samples are addressed on an absolute monotonic clock (index = t * SR)
+    shared with the mic side, so the delay estimate is a plain index shift.
+    Single-machine deployment: one shared reference across calls.
+    """
+
+    SR = 16000
+    CAP = 20 * SR  # 20 s of history
+
+    def __init__(self):
+        self.buf = np.zeros(self.CAP, dtype=np.float32)
+        self.end = 0  # absolute index one past the last written sample
+
+    def push(self, pcm24: bytes):
+        x = np.frombuffer(pcm24, dtype=np.int16).astype(np.float32) / 32768.0
+        if len(x) == 0:
+            return
+        n16 = max(1, int(round(len(x) * self.SR / TARGET_RATE)))
+        r = np.interp(
+            np.linspace(0, len(x) - 1, n16), np.arange(len(x)), x
+        ).astype(np.float32)
+        start = int(time.monotonic() * self.SR)
+        if start + n16 < self.end:
+            return  # clock went backwards; skip rather than corrupt
+        for i in range(0, n16, self.CAP):
+            chunk = r[i : i + self.CAP]
+            pos = (start + i) % self.CAP
+            room = self.CAP - pos
+            self.buf[pos : pos + min(room, len(chunk))] = chunk[:room]
+            if len(chunk) > room:
+                self.buf[: len(chunk) - room] = chunk[room:]
+        self.end = start + n16
+
+    def slice(self, start: int, n: int) -> np.ndarray:
+        """Absolute-index slice; out-of-range samples read as silence."""
+        out = np.zeros(n, dtype=np.float32)
+        lo = max(start, self.end - self.CAP)
+        hi = min(start + n, self.end)
+        if hi <= lo:
+            return out
+        s = lo % self.CAP
+        e = hi % self.CAP
+        if s < e:
+            out[lo - start : hi - start] = self.buf[s:e]
+        else:
+            first = self.CAP - s
+            out[lo - start : lo - start + first] = self.buf[s:]
+            out[lo - start + first : hi - start] = self.buf[:e]
+        return out
+
+
+class EchoCanceller:
+    """Per-call NLMS canceller over the shared EchoReference."""
+
+    SR = 16000
+    TAPS = 512  # 32 ms filter tail (direct-path echo + device jitter)
+    SEARCH_MAX = int(2.0 * SR)  # delay search window: 0–2 s
+    SEARCH_EVERY = int(0.1 * SR)  # re-estimate 10x/s for a fast first lock
+    HIST = int(0.5 * SR)  # mic window used for correlation (reliable lag)
+    MU = 0.3  # NLMS step size (fast convergence; noise floor limits ERLE)
+
+    def __init__(self, ref: EchoReference):
+        self.ref = ref
+        self.w = np.zeros(self.TAPS, dtype=np.float32)
+        self.delay = 0
+        self.mic_pos = None
+        self.mic_end = 0
+        self.mic_hist = np.zeros(0, dtype=np.float32)
+        self.last_search = 0
+        self.locked = False  # first confident delay lock achieved
+        self.pending_delay = None  # candidate re-lock awaiting confirmation
+        self.pending_count = 0
+        self.erle_mic = 0.0
+        self.erle_res = 0.0
+        self.erle_at = time.monotonic()
+        # True while the mic frame is essentially our own TTS coming back;
+        # the ASR paths mute such frames so echo never reaches VAD/Agent.
+        self.echo_dominant = False
+
+    def _estimate_delay(self):
+        m = self.mic_hist
+        # Silence-dominated windows give random correlation peaks; wait
+        # until real echo energy is present before locking a lag.
+        if float(np.dot(m, m)) < 5e-5 * len(m):
+            return
+        d = self.SEARCH_MAX
+        # mic_hist ends at the CURRENT frame end (mic_pos + frame), so the
+        # correlation window must be anchored there — anchoring at mic_pos
+        # shifts the estimate by one frame.
+        end = self.mic_end
+        win = self.ref.slice(end - len(m) - d, len(m) + d)
+        if float(np.dot(win, win)) < 1e-6:
+            return
+        nfft = 1 << (len(win) + len(m)).bit_length()
+        corr = np.fft.irfft(
+            np.fft.rfft(win, nfft) * np.conj(np.fft.rfft(m, nfft)), nfft
+        )
+        k = int(np.argmax(corr[: d + 1]))
+        norm = np.sqrt(float(np.dot(win[k : k + len(m)], win[k : k + len(m)])) * np.dot(m, m)) + 1e-9
+        was_locked = self.locked
+        if corr[k] / norm < (0.7 if was_locked else 0.6):
+            # First lock needs a confident match (the pre-lock guard covers
+            # the wait); re-locks demand even more — a weak peak is usually
+            # near-end speech correlating with unrelated reference content.
+            return  # keep the previous delay
+        new = d - k
+        self.locked = True
+        if self.delay == 0 or abs(new - self.delay) > self.TAPS:
+            if self.delay != 0:
+                # Re-lock hysteresis: a big jump must be confirmed by 3
+                # consecutive estimates (~0.3 s) before resetting the
+                # trained filter — one-off jitter peaks must not churn it.
+                if self.pending_delay is not None and abs(new - self.pending_delay) <= self.TAPS // 4:
+                    self.pending_count += 1
+                else:
+                    self.pending_delay = new
+                    self.pending_count = 1
+                if self.pending_count < 3:
+                    return
+                self.pending_delay = None
+                self.pending_count = 0
+            # (Re)lock: snap to the new lag, drop stale filter state and
+            # seed the center tap with the least-squares gain so cancellation
+            # is immediate instead of waiting for NLMS to converge.
+            self.delay = new
+            self.w[:] = 0
+            seg = win[k : k + len(m)]
+            gain = float(corr[k]) / (float(np.dot(seg, seg)) + 1e-9)
+            self.w[-1] = float(np.clip(gain, -2.0, 2.0))
+        else:
+            self.pending_delay = None
+            self.pending_count = 0
+        # Smaller refinements are intentionally ignored once locked: the
+        # 32 ms filter tail absorbs device jitter around the locked lag.
+
+    def process(self, mic: np.ndarray, now: float = None) -> np.ndarray:
+        n = len(mic)
+        if now is not None:
+            # Offline tests pin the mic clock to the ideal sample timeline.
+            self.mic_pos = int(now * self.SR)
+        elif self.mic_pos is None:
+            # Anchor once, then count samples: the mic timeline must stay
+            # continuous even when frames arrive in bursts (event-loop
+            # congestion). The delay estimate absorbs the constant offset
+            # between the client's send clock and our processing clock.
+            self.mic_pos = int(time.monotonic() * self.SR)
+        if self.ref.end == 0:
+            self.mic_pos += n
+            return mic  # nothing played yet
+        self.mic_hist = np.concatenate([self.mic_hist, mic])[-self.HIST :]
+        self.mic_end = self.mic_pos + n
+        if (
+            self.mic_pos - self.last_search >= self.SEARCH_EVERY
+            and len(self.mic_hist) >= self.HIST
+            and self.ref.end > self.mic_pos - (self.SEARCH_MAX + 2 * self.SR)
+        ):
+            # Once locked, only re-search while the reference still carries
+            # energy at the locked lag — otherwise near-end speech could
+            # spuriously re-lock the delay onto unrelated reference content.
+            probe = self.ref.slice(self.mic_end - self.delay - self.HIST, self.HIST)
+            if not self.locked or float(np.dot(probe, probe)) > 1e-5 * self.HIST:
+                self.last_search = self.mic_pos
+                self._estimate_delay()
+        # Aligned reference window with TAPS-1 pre-roll for the filter history.
+        ref_win = self.ref.slice(self.mic_pos - self.delay - self.TAPS + 1, n + self.TAPS - 1)
+        ref_center = ref_win[self.TAPS - 1 : self.TAPS - 1 + n]
+        # Filter output over the whole window: 'valid' on ref_win (n+TAPS-1
+        # samples) yields exactly n outputs; convolving ref_center (n<TAPS)
+        # would silently swap operands and truncate.
+        y_hat = np.convolve(ref_win, self.w[::-1], mode="valid")
+        mic_e = float(np.dot(mic, mic))
+        echo_e = float(np.dot(y_hat, y_hat))
+        ref_e = float(np.dot(ref_center, ref_center))
+        # Double-talk: mic far louder than BOTH the predicted echo and the
+        # aligned reference energy → a real speaker is present; freeze
+        # adaptation, keep subtracting. The reference term matters at cold
+        # start: y_hat≈0 there, and using it alone would freeze the filter
+        # on pure echo and it would never converge.
+        near_end = mic_e > 4.0 * max(echo_e, ref_e) + 1e-4 * n
+        # Low-excitation gate: with a (near-)silent reference the NLMS
+        # normalization amplifies mic noise into the filter weights; only
+        # adapt while the reference actually carries energy.
+        adapt = (not near_end) and ref_e > 1e-5 * n
+        out = np.empty(n, dtype=np.float32)
+        w = self.w
+        for i in range(n):
+            x = ref_win[i : i + self.TAPS]
+            e = mic[i] - float(np.dot(w, x))
+            out[i] = e
+            if adapt:
+                w += (self.MU * e / (float(np.dot(x, x)) + 1e-3)) * x
+        self.mic_pos += n
+        # Echo dominance: raw mic strongly correlates with the aligned
+        # reference and no louder near-end speaker is present. Threshold
+        # 0.75 keeps equal-level double-talk (corr ~0.6) classified as speech.
+        rc = float(np.dot(mic, ref_center))
+        rn = np.sqrt(mic_e * ref_e) + 1e-9
+        self.echo_dominant = (not near_end) and rc / rn > 0.75
+        # Pre-lock guard: until the first delay lock the filter cannot cancel
+        # anything, so the leading echo would leak into VAD. Match the frame
+        # against the reference over the whole 0–2 s search window (synthesis
+        # pushes ahead of playback, so wall-clock freshness is unreliable);
+        # a strongly matching frame is echo and gets muted, while a louder
+        # near-end speaker (mic energy above 4x the matched echo) passes.
+        if not self.locked:
+            win = self.ref.slice(self.mic_end - n - self.SEARCH_MAX, n + self.SEARCH_MAX)
+            if float(np.dot(win, win)) > 1e-6:
+                nfft = 1 << (len(win) + n).bit_length()
+                corr = np.fft.irfft(
+                    np.fft.rfft(win, nfft) * np.conj(np.fft.rfft(mic, nfft)), nfft
+                )
+                k = int(np.argmax(corr[: self.SEARCH_MAX + 1]))
+                seg_e = float(np.dot(win[k : k + n], win[k : k + n])) + 1e-9
+                pred_e = float(corr[k]) * float(corr[k]) / seg_e
+                match = float(corr[k]) / (np.sqrt(seg_e * mic_e) + 1e-9)
+                # 40 ms frames correlate weakly at onsets/transitions; 0.35
+                # still separates echo from unrelated near-end speech, and
+                # the energy guard below keeps louder real speakers passing.
+                if match > 0.35 and mic_e <= 4.0 * pred_e + 1e-4 * n:
+                    self.echo_dominant = True
+        # ERLE attribution every 10 s while echo is actually present.
+        if ref_e > 1e-5 * n:
+            self.erle_mic += mic_e
+            self.erle_res += float(np.dot(out, out))
+        now = time.monotonic()
+        if now - self.erle_at >= 10.0:
+            if self.erle_mic > 1e-6 and self.erle_res > 1e-12:
+                log.info(
+                    "AEC ERLE %.1f dB (delay %d ms)",
+                    10 * np.log10(self.erle_mic / self.erle_res),
+                    self.delay * 1000 // self.SR,
+                )
+            self.erle_mic = self.erle_res = 0.0
+            self.erle_at = now
+        return out
+
+
+echo_ref = EchoReference() if AEC_ENABLED else None
 
 
 def _pick(patterns):
@@ -238,7 +510,10 @@ def _load_qwen3_tts():
         model = load_model(str(QWEN3_TTS_DIR))
         mlx_tts = model
         # Warm Metal kernels so the first real sentence pays no compile cost.
-        for _ in mlx_tts.generate("你好。", voice=QWEN3_VOICES[0], lang_code="auto"):
+        for _ in mlx_tts.generate(
+            "你好。", voice=QWEN3_VOICE, instruct=QWEN3_INSTRUCT,
+            temperature=QWEN3_TEMPERATURE, lang_code="auto",
+        ):
             pass
         tts_backend = "qwen3"
         log.info("TTS ready: Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit (MLX)")
@@ -319,6 +594,7 @@ def load_models():
         vad_model_path = str(VAD_PATH)
     else:
         log.error("silero VAD missing: %s", VAD_PATH)
+    _load_spk()
     _load_qwen3_tts()
     if mlx_tts is None:
         _load_kokoro()
@@ -355,6 +631,52 @@ def load_models():
         log.exception("TTS model load failed")
 
 
+def _load_spk():
+    """3D-Speaker CAM++ zh — optional voiceprint embedding extractor."""
+    global spk_extractor
+    model = SPK_DIR / "model.onnx"
+    if not model.exists():
+        log.info("Voiceprint model absent at %s — run scripts/setup-voice-lite.sh", SPK_DIR)
+        return
+    try:
+        spk_extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
+            sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(model), num_threads=THREADS, provider="cpu"
+            )
+        )
+        log.info("Voiceprint ready: CAM++ zh (%d-dim)", spk_extractor.dim)
+    except Exception:
+        spk_extractor = None
+        log.exception("Voiceprint model load failed — gate disabled (fail-open)")
+
+
+def _spk_embed_sync(audio: np.ndarray):
+    """L2-normalized speaker embedding, or None when unavailable/too short."""
+    if spk_extractor is None or len(audio) < 4800:  # <0.3 s: no discriminative power
+        return None
+    try:
+        s = spk_extractor.create_stream()
+        s.accept_waveform(16000, audio.astype(np.float32))
+        if not spk_extractor.is_ready(s):
+            return None
+        emb = np.asarray(spk_extractor.compute(s), dtype=np.float32)
+        n = float(np.linalg.norm(emb))
+        if n < 1e-6:
+            return None
+        return emb / n
+    except Exception:
+        log.exception("Voiceprint embed failed")
+        return None
+
+
+async def spk_embed_b64(audio: np.ndarray):
+    """Embedding as base64 float32 (~1 KB) for the final event's "spk" field."""
+    emb = await asyncio.get_running_loop().run_in_executor(spk_executor, _spk_embed_sync, audio)
+    if emb is None:
+        return None
+    return base64.b64encode(emb.tobytes()).decode()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     load_models()
@@ -372,7 +694,25 @@ async def health():
         "asr_backend": asr_backend,
         "tts": tts is not None or mlx_tts is not None,
         "tts_backend": tts_backend,
+        "aec": AEC_ENABLED,
+        "spk": spk_extractor is not None,
     }
+
+
+@app.post("/embed")
+async def embed(body: dict):
+    """Voiceprint enrollment helper: base64 16 kHz s16le → embedding list."""
+    if spk_extractor is None:
+        return JSONResponse(status_code=503, content={"error": "voiceprint model not loaded"})
+    try:
+        raw = base64.b64decode(body.get("audio") or "", validate=True)
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "audio must be base64 16k s16le"})
+    emb = await asyncio.get_running_loop().run_in_executor(spk_executor, _spk_embed_sync, audio)
+    if emb is None:
+        return JSONResponse(status_code=422, content={"error": "audio too short or embedding failed"})
+    return {"embedding": emb.tolist()}
 
 
 @app.websocket("/asr")
@@ -399,11 +739,12 @@ async def asr_ws(ws: WebSocket):
         )
     )
     await ws.send_json({"type": "ready"})
+    aec = EchoCanceller(echo_ref) if echo_ref is not None else None
     try:
         if qwen_model is not None:
-            await _asr_qwen(ws, vad)
+            await _asr_qwen(ws, vad, aec)
         else:
-            await _asr_sherpa(ws, vad)
+            await _asr_sherpa(ws, vad, aec)
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -414,10 +755,12 @@ async def asr_ws(ws: WebSocket):
             pass
 
 
-async def _asr_sherpa(ws: WebSocket, vad):
+async def _asr_sherpa(ws: WebSocket, vad, aec=None):
     """Streaming sherpa-onnx path: partials per decode, finals on endpoint."""
     window = vad.window_size()
-    need_speech = max(1, int(0.15 * 16000 / window))
+    # With AEC on, the first ~0.25 s of echo can leak before the delay lock;
+    # a 0.25 s onset hysteresis keeps that leak from triggering barge-in.
+    need_speech = max(1, -(-int((0.25 if aec is not None else 0.15) * 16000) // window))
     need_silence = max(1, int(0.3 * 16000 / window))
     speech_run = 0
     silence_run = 0
@@ -425,6 +768,7 @@ async def _asr_sherpa(ws: WebSocket, vad):
     stream = recognizer.create_stream()
     in_speech = False
     last_partial = ""
+    seg_audio = []  # post-AEC samples of the current utterance, for voiceprint
     while True:
         msg = await ws.receive()
         if msg["type"] == "websocket.disconnect":
@@ -433,6 +777,10 @@ async def _asr_sherpa(ws: WebSocket, vad):
         if not data:
             continue
         samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        if aec is not None:
+            samples = aec.process(samples)
+            if aec.echo_dominant:
+                samples = np.zeros_like(samples)
         # VAD drives barge-in (speech_started), mirroring cloud server_vad.
         vad_buf = np.concatenate([vad_buf, samples])
         while len(vad_buf) >= window:
@@ -452,6 +800,10 @@ async def _asr_sherpa(ws: WebSocket, vad):
                 in_speech = False
                 silence_run = 0
                 await ws.send_json({"type": "speech_stopped"})
+        seg_audio.append(samples)
+        if sum(len(s) for s in seg_audio) > QWEN_MAX_SEG:
+            # Long silence between endpoints must not grow the buffer forever.
+            seg_audio = [np.concatenate(seg_audio)[-QWEN_MAX_SEG:]]
         # Streaming transcription with endpoint-based finals.
         stream.accept_waveform(16000, samples)
         while recognizer.is_ready(stream):
@@ -463,9 +815,14 @@ async def _asr_sherpa(ws: WebSocket, vad):
                 await ws.send_json({"type": "partial", "text": text, "stash": ""})
         if recognizer.is_endpoint(stream):
             if text.strip():
-                await ws.send_json({"type": "final", "text": text.strip()})
+                ev = {"type": "final", "text": text.strip()}
+                spk = await spk_embed_b64(np.concatenate(seg_audio))
+                if spk:
+                    ev["spk"] = spk
+                await ws.send_json(ev)
             recognizer.reset(stream)
             last_partial = ""
+            seg_audio = []
 
 
 # Qwen3-ASR transcribes whole utterances, so silero VAD doubles as the
@@ -484,10 +841,10 @@ def _qwen_transcribe(audio: np.ndarray) -> str:
     return (out.text or "").strip()
 
 
-async def _asr_qwen(ws: WebSocket, vad):
+async def _asr_qwen(ws: WebSocket, vad, aec=None):
     """VAD-segmented Qwen3-ASR: finals per utterance, throttled partials."""
     window = vad.window_size()
-    need_speech = max(1, int(0.15 * 16000 / window))
+    need_speech = max(1, -(-int((0.25 if aec is not None else 0.15) * 16000) // window))
     need_silence = max(1, int(0.3 * 16000 / window))
     need_end = max(1, int(QWEN_END_SILENCE * 16000 / window))
     loop = asyncio.get_running_loop()
@@ -520,7 +877,11 @@ async def _asr_qwen(ws: WebSocket, vad):
             return
         if kind == "final":
             if text:
-                await ws.send_json({"type": "final", "text": text})
+                ev = {"type": "final", "text": text}
+                spk = await spk_embed_b64(audio)
+                if spk:
+                    ev["spk"] = spk
+                await ws.send_json(ev)
         elif job_gen == gen and capturing and text and text != last_partial:
             last_partial = text
             await ws.send_json({"type": "partial", "text": text, "stash": ""})
@@ -551,6 +912,10 @@ async def _asr_qwen(ws: WebSocket, vad):
             if not data:
                 continue
             samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+            if aec is not None:
+                samples = aec.process(samples)
+                if aec.echo_dominant:
+                    samples = np.zeros_like(samples)
             vad_buf = np.concatenate([vad_buf, samples])
             while len(vad_buf) >= window:
                 chunk = vad_buf[:window]
@@ -649,21 +1014,36 @@ async def tts_ws(ws: WebSocket):
     def generate(text: str):
         if mlx_tts is not None:
             if tts_backend == "qwen3":
-                voice = TTS_VOICE_PIN or QWEN3_VOICES[state["voice"] % len(QWEN3_VOICES)]
-                lang = "auto"
-            else:
-                voice = TTS_VOICE_PIN or KOKORO_VOICES[state["voice"] % len(KOKORO_VOICES)]
-                lang = "z"
+                # Pinned voice + style: ignore the gateway speaker id so the
+                # broadcast stays one consistent persona.
+                with mlx_lock:
+                    for attempt in range(2):
+                        parts = [
+                            np.asarray(r.audio, dtype=np.float32)
+                            for r in mlx_tts.generate(
+                                text, voice=QWEN3_VOICE, instruct=QWEN3_INSTRUCT,
+                                temperature=QWEN3_TEMPERATURE,
+                                speed=state["speed"], lang_code="auto",
+                            )
+                        ]
+                        samples = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+                        # Rare sampling fluke: empty/near-silent output. Retry once.
+                        if len(samples) >= 2400 and float(np.max(np.abs(samples))) > 1e-3:
+                            break
+                        log.warning("Qwen3-TTS produced empty audio (attempt %d) — retrying", attempt + 1)
+                return samples, mlx_tts.sample_rate
+            voice = KOKORO_VOICE
             with mlx_lock:
                 parts = [
                     np.asarray(r.audio, dtype=np.float32)
                     for r in mlx_tts.generate(
-                        text, voice=voice, speed=state["speed"], lang_code=lang
+                        text, voice=voice, speed=state["speed"], lang_code="z"
                     )
                 ]
             return np.concatenate(parts), mlx_tts.sample_rate
         with tts_lock:
-            audio = tts.generate(text, sid=state["voice"], speed=state["speed"])
+            # melo fallback also stays on one fixed speaker for consistency.
+            audio = tts.generate(text, sid=0, speed=state["speed"])
         return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
 
     async def worker():
@@ -677,6 +1057,10 @@ async def tts_ws(ws: WebSocket):
             samples, sr = await loop.run_in_executor(None, generate, item)
             samples = _normalize_loudness(samples, sr)
             pcm = _resample_to_24k(samples, sr)
+            # A1: remember exactly what the client is about to play so the
+            # mic path can cancel it coming back through the speakers.
+            if echo_ref is not None:
+                echo_ref.push(pcm)
             for i in range(0, len(pcm), FRAME_BYTES):
                 await ws.send_bytes(pcm[i : i + FRAME_BYTES])
 

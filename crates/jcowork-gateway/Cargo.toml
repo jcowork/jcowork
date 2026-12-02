@@ -42,3 +42,4 @@ async-trait = { workspace = true }
 tempfile = { workspace = true }
 sqlx = { workspace = true }
 jcowork-llm = { workspace = true, features = ["test-utils"] }
+tokio-tungstenite = { workspace = true }

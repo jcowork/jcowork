@@ -18,6 +18,11 @@ export default defineConfig({
         target: process.env.API_TARGET || 'http://localhost:3000',
         changeOrigin: true,
       },
+      // Voiceprint enrollment is plain HTTP too — same ordering rule.
+      '/api/voice/voiceprint': {
+        target: process.env.API_TARGET || 'http://localhost:3000',
+        changeOrigin: true,
+      },
       '/api/voice': {
         target: process.env.API_TARGET || 'ws://localhost:3000',
         changeOrigin: true,

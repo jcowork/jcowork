@@ -191,10 +191,10 @@ sherpa-onnx 用 endpoint 规则产出 final，partial 取当前解码结果。
 
 - 方案 A：CosyVoice2 零样本克隆——录 3–10s 参考音频（或选用开源参考音色），
   `local_voice` 存参考音频路径/预置音色名；支持语速参数。可在 Settings 上传参考音频。
-- 方案 B：Apple Silicon 用 Qwen3-TTS-12Hz-1.7B-CustomVoice 预置说话人（`local_voice` = sid 数字，
-  按序映射 Vivian/Serena/Uncle_Fu/Dylan，`VOICE_LITE_TTS_VOICE` 可固定音色）；Qwen3-TTS 缺失时
-  回退 Kokoro-82M-v1.1-zh 音色包（zf_001/zf_002/zm_010/zm_011）；其他平台
-  vits-melo-tts-zh_en 自带说话人 id（`local_voice` = sid 数字）；无需克隆。
+- 方案 B：播报风格定格为单一 persona——Apple Silicon 固定 Qwen3-TTS Vivian（明亮少女音色）
+  + 幽默俏皮风格 instruct（`VOICE_LITE_TTS_INSTRUCT` 可改），忽略 gateway 的 `local_voice` sid，
+  保证整通电话音色/风格一致；`VOICE_LITE_TTS_VOICE` 可换固定音色。Qwen3-TTS 缺失时回退
+  Kokoro zf_001（同样单一音色）；其他平台 vits-melo-tts-zh_en 固定 sid 0；无需克隆。
 - 许可注意：克隆他人音色需取得授权；参考音频仅存本机 `JCWORK_DATA_DIR`，不出内网。
 
 ---
@@ -361,8 +361,8 @@ FluidInference 转换，Apache-2.0），melo 保留为非 Apple 平台/加载失
 24kHz 输出，预置说话人 Vivian/Serena/Uncle_Fu/Dylan（中文）等，无需克隆。
 
 **接入**：`app.py` 新增 `_load_qwen3_tts()` 为主 TTS，加载失败回退 Kokoro，再回退 melo；
-`VOICE_LITE_TTS=qwen3|kokoro|melo`（默认 auto=优先 qwen3），`VOICE_LITE_TTS_VOICE` 可固定音色；
-sid 按序映射 Vivian/Serena/Uncle_Fu/Dylan。响度归一、24k 重采样、40ms 分帧为所有后端共用。
+`VOICE_LITE_TTS=qwen3|kokoro|melo`（默认 auto=优先 qwen3）；音色策略见 §9.5（单一少女音色定格）。
+响度归一、24k 重采样、40ms 分帧为所有后端共用。
 
 **下载坑（已修复）**：huggingface.co 不可达、hf-mirror 大文件限速（~360KB/s），改用 ModelScope CN CDN
 （8 worker×64MB 并行 Range + 断点续传 + 重试）。**ModelScope files API 的 `Size` 字段返回 safetensors
@@ -382,6 +382,114 @@ sid 按序映射 Vivian/Serena/Uncle_Fu/Dylan。响度归一、24k 重采样、4
 **依赖**：无新增——CustomVoice 预置说话人路径不走 ref_audio/`load_audio`，故无需 soundfile；
 mlx-audio==0.6.8 已含 `qwen3_tts`。模型目录 `Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`（~3GB：
 model 2.39GB + speech_tokenizer 682MB），setup 脚本 Apple Silicon 自动下载。
+
+### 9.5 播报风格定格：单一少女音色 + 幽默风格（2026-11-26）
+
+**问题**：初版 sid 按序映射 Vivian/Serena/Uncle_Fu/Dylan 四个说话人（含大叔/方言男声），
+切换 sid 音色跳变；默认采样 temperature=0.9 句间韵律漂移大，风格不一致。
+
+**方案**（app.py）：
+- 固定 **Vivian**（官方描述 “Bright, slightly edgy young female voice”，最贴合少女+幽默）；
+  忽略 gateway sid；Kokoro 兜底固定 zf_001、melo 固定 sid 0——所有后端单一音色。
+- instruct 风格指令（CustomVoice 支持中文自然语言）：“用幽默俏皮的少女语气说话，语调活泼自然，
+  带一点机智的调侃感，节奏轻快。”；`VOICE_LITE_TTS_INSTRUCT` 可覆盖。
+- temperature 0.9→0.6 降低句间韵律漂移；空音频（低概率采样失手，实验实测约 1/14）自动重试一次。
+
+**验证**（`/tts` WS 实测，8 句×4 个不同 sid，旧代码会出 4 种音色）：
+
+| 指标 | 结果 |
+|---|---|
+| ASR 回环 | 8/8 精确（instruct+降温后可懂度无损） |
+| 音色一致性 | 各 sid 基频中位数 261/298/253Hz，同处少女音区（对照 Uncle_Fu ~125Hz）；合并 391 帧中位 263.7Hz；句间中位 F0 差异为疑问句上扬等自然韵律，非说话人切换 |
+| TTFA | mean 1.73s（instruct 略增首包，仍句子级流式） |
+| 空音频 | 0 次告警（重试护栏在位） |
+
+### 9.6 ASR 语义决策门：杂音不进 Agent（2026-11-26）
+
+**问题**：ASR final 之前只有“非空 + ≥100ms”过滤，麦克风杂音/语气词/识别幻觉
+（实测日志里出现“嗯。”“简直是不可思议的，这样啊。”）会直接触发 Agent 回合。
+
+**方案**（gateway `voice.rs`，ASR final 之后、Agent 之前）：
+1. 启发式预过滤 `obvious_noise`：纯标点/空白、≤3 个纯语气词（嗯/啊/呃/哦…）直接拒绝，零延迟。
+2. LLM 决策模型 `semantic_gate`：同一会话模型短 prompt 判 YES/NO（有意义的问题/请求/
+   陈述/简短指令→YES；杂音幻觉/语气词堆砌/无法理解的碎片→NO；拿不准→YES），6s 超时。
+3. **fail-open**：仅当流完整结束且首词为 NO 才拒绝；超时/报错/无法解析一律放行，模型故障不会让用户“失声”。
+4. 拒绝时发 `asr_ignored` 事件（前端清掉 partial 气泡、保持 listening，不产生聊天消息）；
+   决策写入 JSONL `voice_stage asr_gate {decision, reason, gate_ms, text}` + `llm_request` 可审计。
+5. `JCWORK_VOICE_SEMANTIC_GATE=off` 可关闭。代价：每句多一次短 LLM 调用（实测 ~1.3s）。
+
+**验证**（独立 jcowork-server :8080，三段合成语音分别灌入 /api/voice）：
+
+| 输入 | 结果 |
+|---|---|
+| 语气词“嗯……啊……嗯。” | 3 段全部 `asr_ignored`（启发式，gate_ms=0），无 Agent 回合 |
+| 无意义碎片“那个就是然后嗯这个。” | `asr_ignored`（LLM 判 NO，gate_ms≈1255） |
+| 正常问题“你好，请用一句话介绍一下你自己。” | `asr_final` 精确 → Agent 真实回复 → TTS 9.52s 音频 |
+
+另：全链路播报基线（桌面网关 :3000）PASS——ASR 精确、回复正常、TTS 音频 RMS 0.0625、
+ASR 反解播报与改写稿一致；单元测试 voice 6/6（含决策门 3 例）。
+注意：默认模型 moonshot:kimi-k2.6 的 API key 已失效（401），验证改用 deepseek:deepseek-v4-flash；
+用户需在设置里更换默认模型或更新 Moonshot key。
+
+### 9.7 语音链路加固：A1 回声消除 + A2 确认式抢话 + A4 声纹门禁（2026-11-28）
+
+**问题**：jhx02 日志（11-28）证实 TTS 全天 `tts_first_audio`=0——每次首包前都被 `barge_in`
+掐断，触发源是扬声器回声/旁人说话被麦克风收回。三道防线按信号流顺序生效，全部 fail-open
+（任何新模块故障放行/保持旧行为，绝不让人“失声”）：
+
+```
+麦克风 → [A1 回声消除@sidecar] → VAD/ASR → final(+声纹)
+       → [A4 声纹门禁@网关] → [语义决策门(§9.6)] → [A2 确认式抢话@网关] → Agent → TTS
+```
+
+**A1 服务端回声消除**（app.py）：sidecar 自己合成 TTS，持有完美参考信号。
+- `/tts` worker 在发送每帧 PCM 前把 24k→16k 重采样帧追加进全局 `EchoReference` 环形缓冲（最近 20s）。
+- FFT 互相关在 0–2s 窗口搜索麦克风与参考的对齐延迟（覆盖浏览器播放队列+设备+网络往返），
+  锁定判据相关度 0.6/0.7 + 连续 3 次一致的滞回，锁定后 ±50ms 微调。
+- 512 抽头（32ms 尾长）时域 NLMS 逐样本对消，残差送 VAD；双讲保护：麦克风能量显著高于
+  参考预测时冻结自适应；`echo_dominant`（相关 >0.75）帧不产生 `speech_started`，AEC 开启时
+  VAD 起始滞回 0.25s。每 10s 日志输出 ERLE 便于归因。
+- `VOICE_LITE_AEC=off` 关闭；`/health` 增加 `aec` 字段。参考缓冲全局共享，
+  本地单机单活跃通话场景成立（多用户并发通话不适用）。
+
+**A2 确认式抢话**（gateway `voice.rs`）：把“丢 TTS/中止任务”从 VAD 瞬时边沿推迟到
+final 通过全部门禁之后。
+- `SpeechStarted` 只记 `voice_stage barge_in_candidate`，不再 abort/`tts_cancel`/`user_speaking`；
+  partial 气泡照常显示。
+- final 通过门禁 → 完整抢话（abort 旧任务、丢 TTS、`tts_cancel`+`user_speaking`、清
+  spoken/segmenter），记 `barge_in_confirmed`，再开新回合。
+- **被拒 final（杂音/非主人）什么都不做，TTS 继续播**——jhx02 问题的直接修复。
+- `JCWORK_VOICE_BARGEIN=instant` 恢复旧行为。代价：真打断生效延迟 ≈ 0.7s 端点 + 0.5s ASR
+  + 1s 门禁 ≈ 2.2s；“停”等指令走同一路径。前端 `voiceClient.ts` 无需改。
+
+**A4 声纹门禁**（主人识别，仅本地 ASR 路径；云端 Omni 无段音频回传，spk 缺失自动跳过）：
+- 模型：3D-Speaker **CAM++ 中文**（sherpa-onnx 格式，~28MB，CPU 实时），
+  `scripts/setup-voice-lite.sh` 下载（GitHub releases 主源 + hf-mirror 兜底），存
+  `~/.jcowork/data/models/voice-lite/3dspeaker-campplus-zh/`；加载失败→声纹整体跳过。
+- sidecar：`/asr` 两条路径（Qwen/sherpa）的 final 事件附带 `"spk"`（该段音频 192 维
+  L2 归一化嵌入，base64 float32 ~1KB）；新增 `POST /embed`（base64 16k s16le → 嵌入）供注册用；
+  `/health` 增加 `spk` 字段。
+- 网关：每用户注册库 `{data_dir}/{user_id}/voiceprint.json`（平均归一化嵌入+时间+样本数）；
+  `GET/POST/DELETE /api/voice/voiceprint`（普通用户鉴权，POST 逐条调 sidecar `/embed`，
+  平均+归一化后原子落盘）。
+- 门禁位置：启发式之后、LLM 语义门之前（本地余弦 ~0ms，先挡非主人省 LLM 开销）。
+  已注册且 spk 存在时 cosine < 阈值 → 拒绝，发 `asr_ignored`，记
+  `asr_gate {reason:"voiceprint", score}`；未注册/spk 缺失/存储损坏/维度不符一律跳过。
+- 阈值 `VoiceConfig.voiceprint_threshold` 默认 **0.5**，env `JCWORK_VOICE_SPK_THRESHOLD`
+  可覆盖（0.0–1.0）。CAM++ 对短于 1s 的片段判别力弱，短指令（“停”）声纹失败时 fail-open 放行。
+- 注册 UI：设置页“声纹门禁”卡片（所有用户），引导录 3 句（每句 ~5s，浏览器解码重采样
+  16k PCM 上传），需安静环境；支持重录/删除，zh/en 文案。
+
+**验证**：
+
+| 项目 | 结果 |
+|---|---|
+| A1 回环（TTS 句延迟 150–400ms、增益 0.5 叠噪灌回 /asr） | 8/8 无 `speech_started`/无 final；离线 ERLE 30.8dB；真人问题混回声仍精确识别；`AEC=off` 恢复旧行为 |
+| A2 单测 | 被拒 final 后 TTS 会话保留；通过 final 后 TTS 丢弃+任务 abort；`instant` 开关回退旧行为 |
+| A4 sidecar 实测 | `/embed` 192 维单位范数；400/422 错误分支正确；`/asr` final 携带 spk，与 `/embed` 同句 cosine 0.77–0.84 |
+| A4 网关单测 | 门禁四分支（高/低分、未注册、spk 缺失）+ 损坏存储 fail-open + 阈值边界 + 平均归一化，6/6 |
+| 注册 API 集成测试 | 401/400 校验、3 样本注册落盘、真人放行/陌生人 `asr_ignored`/无 spk 放行、DELETE 幂等、模型未加载 503 |
+| 全量回归 | jcowork-gateway 139 lib + 62 integration 全绿；jcowork-voice 21/21；`tsc --noEmit` 无错 |
 
 ---
 

@@ -3655,3 +3655,539 @@ async fn test_rsi_source_directory_is_admin_configurable() {
     assert_eq!(body["source_configured"], json!(null));
     assert_eq!(body["source_root"], json!(expected_source_root()));
 }
+
+// ── Voice confirmed barge-in (A2) ──────────────────────────────────────
+
+/// Read the next JSON event from a voice WS, skipping binary frames.
+async fn voice_recv<S>(ws: &mut S) -> serde_json::Value
+where
+    S: futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    use futures::StreamExt;
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(20), ws.next())
+            .await
+            .expect("voice event timeout")
+            .expect("voice ws closed")
+            .expect("voice ws error");
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
+            return serde_json::from_str(&t).expect("voice event must be JSON");
+        }
+    }
+}
+
+/// Assert that within `ms` only `allowed` event types arrive — used to prove
+/// playback is NOT cut during the protected windows.
+async fn voice_expect_only<S>(ws: &mut S, ms: u64, allowed: &[&str])
+where
+    S: futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                let ty = v["type"].as_str().unwrap_or("");
+                assert!(
+                    allowed.contains(&ty),
+                    "unexpected voice event in protected window: {v}"
+                );
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(_) => panic!("voice ws closed during protected window"),
+        }
+    }
+}
+
+/// Drive /api/voice against mock local ASR/TTS sidecars and verify the
+/// confirmed-barge-in contract: a raw VAD edge or a gate-rejected final must
+/// NOT cut playback; only a gate-accepted final interrupts. The instant-mode
+/// fallback is exercised in the SAME test because the process environment is
+/// global and parallel tests would race on it.
+#[tokio::test]
+async fn test_voice_confirmed_barge_in() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    // Mock ASR: emits test-commanded events, drops mic frames. Accepts
+    // sequential connections (one per call).
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let asr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asr_addr = asr_listener.local_addr().unwrap();
+    let asr_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = asr_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            if ws
+                .send(Message::Text(json!({"type": "ready"}).to_string().into()))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(ev) => {
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() { break; }
+                        }
+                        None => return,
+                    },
+                    msg = ws.next() => match msg {
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                }
+            }
+        }
+    });
+
+    // Mock TTS: streams 60 binary frames ~40ms apart per text chunk, giving
+    // the test a real "playing" window to interrupt (or not).
+    let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tts_addr = tts_listener.local_addr().unwrap();
+    let tts_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = tts_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or(json!({}));
+                    match v["type"].as_str().unwrap_or("") {
+                        "text" => {
+                            for i in 0..60u8 {
+                                if ws.send(Message::Binary(vec![i; 1920].into())).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            }
+                        }
+                        "finish" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"type": "done"}).to_string().into()))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    // Point the local backend at the mocks. The config is snapshotted into
+    // AppState by TestApp::new(), so the env is cleared right after.
+    // SAFETY: single test, sequential env access; values restored immediately
+    // after the snapshot so parallel tests see at most a brief local backend.
+    unsafe {
+        std::env::set_var("JCWORK_VOICE_BACKEND", "local");
+        std::env::set_var("JCWORK_VOICE_LOCAL_ASR_URL", format!("ws://{asr_addr}/asr"));
+        std::env::set_var("JCWORK_VOICE_LOCAL_TTS_URL", format!("ws://{tts_addr}/tts"));
+    }
+    let app = TestApp::new().await;
+    // SAFETY: same rationale as above — restoring the process environment.
+    unsafe {
+        std::env::remove_var("JCWORK_VOICE_BACKEND");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_ASR_URL");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_TTS_URL");
+    }
+    let token = app.bootstrap_admin().await;
+    // The bootstrap token is gated behind a forced password change.
+    let new_pass = app.change_admin_password(&token).await;
+    let (status, resp) = app
+        .login_raw(jcowork_gateway::auth::DEFAULT_ADMIN_USERNAME, &new_pass)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = resp["token"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let start_msg = Message::Text(
+        json!({"type": "start", "history": [], "model": "mock:test-model"}).to_string().into(),
+    );
+
+    // ── Confirmed mode (default) ──
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/voice?token={token}&conv=voicebarge1"
+    ))
+    .await
+    .unwrap();
+    ws.send(start_msg.clone()).await.unwrap();
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("voice_ready"));
+
+    // Accepted utterance → agent turn → spoken rewrite → TTS playing.
+    cmd_tx
+        .send(json!({"type": "final", "text": "你好，请介绍一下你自己"}))
+        .unwrap();
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        if ev["type"] == json!("tts_audio") {
+            break;
+        }
+    }
+
+    // Raw VAD edge while playing: must NOT cut playback.
+    cmd_tx.send(json!({"type": "speech_started"})).unwrap();
+    voice_expect_only(&mut ws, 250, &["tts_audio", "asr_partial"]).await;
+
+    // Gate-rejected final (filler) while playing: still no cut.
+    cmd_tx.send(json!({"type": "final", "text": "嗯。"})).unwrap();
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        if ev["type"] == json!("asr_ignored") {
+            break;
+        }
+        assert_eq!(ev["type"], json!("tts_audio"), "unexpected event: {ev}");
+    }
+    voice_expect_only(&mut ws, 250, &["tts_audio"]).await;
+
+    // Gate-accepted final: NOW the interruption lands. TTS frames already
+    // in flight may still arrive before the cancel — tolerate those, but
+    // nothing else (and never asr_ignored).
+    cmd_tx
+        .send(json!({"type": "final", "text": "换个话题，今天天气怎么样"}))
+        .unwrap();
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        if ev["type"] == json!("tts_cancel") {
+            break;
+        }
+        assert_eq!(ev["type"], json!("tts_audio"), "accepted final must cut TTS: {ev}");
+    }
+    let ev = voice_recv(&mut ws).await;
+    assert_eq!(ev["type"], json!("user_speaking"));
+    let ev = voice_recv(&mut ws).await;
+    assert_eq!(ev["type"], json!("asr_final"));
+    let _ = ws.close(None).await;
+
+    // ── Instant mode (legacy fallback) ──
+    // SAFETY: sequential env access within this single test; restored below.
+    unsafe { std::env::set_var("JCWORK_VOICE_BARGEIN", "instant") };
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/voice?token={token}&conv=voicebarge2"
+    ))
+    .await
+    .unwrap();
+    ws2.send(start_msg).await.unwrap();
+    assert_eq!(voice_recv(&mut ws2).await["type"], json!("voice_ready"));
+    cmd_tx.send(json!({"type": "speech_started"})).unwrap();
+    let ev = voice_recv(&mut ws2).await;
+    assert_eq!(ev["type"], json!("tts_cancel"), "instant mode cuts on VAD edge");
+    let ev = voice_recv(&mut ws2).await;
+    assert_eq!(ev["type"], json!("user_speaking"));
+    let _ = ws2.close(None).await;
+    // SAFETY: restoring the process environment (see above).
+    unsafe { std::env::remove_var("JCWORK_VOICE_BARGEIN") };
+
+    asr_task.abort();
+    tts_task.abort();
+    serve_task.abort();
+}
+
+// ── Voiceprint enrollment + gate (A4) ──────────────────────────────
+
+/// Minimal HTTP mock of the sidecar's POST /embed: answers every request
+/// with the fixed "owner" embedding [1, 0, 0], one request per connection.
+/// The returned flag flips it to 503 (model not loaded) — deterministic,
+/// unlike closing the port, which parallel tests could immediately reuse.
+async fn spawn_embed_mock() -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down_task = down.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let down_conn = down_task.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let (status, body): (&str, &[u8]) =
+                    if down_conn.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("503 Service Unavailable", br#"{"error":"voiceprint model not loaded"}"#)
+                    } else {
+                        ("200 OK", br#"{"embedding":[1.0,0.0,0.0]}"#)
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+    (addr, task, down)
+}
+
+/// Enrollment API (normal user) + the cosine gate on voice finals: a
+/// stranger embedding is ignored, a missing embedding fails open, the
+/// owner embedding passes. Uses the same mock-ASR pattern as the A2 test.
+#[tokio::test]
+async fn test_voiceprint_enrollment_and_gate() {
+    use base64::Engine;
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn spk_b64(emb: &[f32]) -> String {
+        let bytes: Vec<u8> = emb.iter().flat_map(|x| x.to_le_bytes()).collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    let (embed_addr, embed_task, embed_down) = spawn_embed_mock().await;
+
+    // Mock ASR emitting test-commanded events (same shape as the A2 test).
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let asr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asr_addr = asr_listener.local_addr().unwrap();
+    let asr_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = asr_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            if ws
+                .send(Message::Text(json!({"type": "ready"}).to_string().into()))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(ev) => {
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() { break; }
+                        }
+                        None => return,
+                    },
+                    msg = futures::StreamExt::next(&mut ws) => match msg {
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                }
+            }
+        }
+    });
+
+    // A dead TTS address: accepted finals spawn agent turns whose spoken
+    // rewrite finds no TTS — fine, the assertions stop at asr_final.
+    let dead_tts = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_tts_addr = dead_tts.local_addr().unwrap();
+    drop(dead_tts);
+
+    // SAFETY: single test, sequential env access; restored right after the
+    // TestApp snapshot so parallel tests see at most a brief local backend.
+    unsafe {
+        std::env::set_var("JCWORK_VOICE_BACKEND", "local");
+        std::env::set_var("JCWORK_VOICE_LOCAL_ASR_URL", format!("ws://{asr_addr}/asr"));
+        std::env::set_var("JCWORK_VOICE_LOCAL_TTS_URL", format!("ws://{dead_tts_addr}/tts"));
+    }
+    let app = TestApp::new().await;
+    // SAFETY: restoring the process environment (see above).
+    unsafe {
+        std::env::remove_var("JCWORK_VOICE_BACKEND");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_ASR_URL");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_TTS_URL");
+    }
+    // A NORMAL user (not admin) owns the enrollment endpoints; the admin
+    // only repoints the sidecar URL at the mocks via the existing API.
+    let admin_token = app.seed_and_login_admin().await;
+    let (uid, token) = app.provision_user().await;
+
+    // Phase 1: local_asr_url points at the HTTP embed mock (the /embed URL
+    // is derived from it).
+    let res = app
+        .make_request_with_token(
+            Some(&admin_token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"local_asr_url": format!("ws://{embed_addr}/asr")})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Unauthenticated access is refused; a fresh account is not enrolled.
+    let res = app.make_request_with_token(None, "GET", "/api/voice/voiceprint", None).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = app.make_request_with_token(Some(&token), "GET", "/api/voice/voiceprint", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await["enrolled"], json!(false));
+
+    // Bad requests: empty list, invalid base64, too-short sample.
+    let res = app
+        .make_request_with_token(Some(&token), "POST", "/api/voice/voiceprint", Some(json!({"samples": []})))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = app
+        .make_request_with_token(Some(&token), "POST", "/api/voice/voiceprint", Some(json!({"samples": ["!!!"]})))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let short = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 1000]);
+    let res = app
+        .make_request_with_token(Some(&token), "POST", "/api/voice/voiceprint", Some(json!({"samples": [short]})))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Three valid samples → averaged enrollment persisted per user.
+    let sample = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 9600]);
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "POST",
+            "/api/voice/voiceprint",
+            Some(json!({"samples": [sample, sample, sample]})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_of(res).await;
+    assert_eq!(body["enrolled"], json!(true));
+    assert_eq!(body["samples"], json!(3));
+    let stored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{}/{}/voiceprint.json", app.data_dir, uid)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["embedding"], json!([1.0, 0.0, 0.0]));
+    let res = app.make_request_with_token(Some(&token), "GET", "/api/voice/voiceprint", None).await;
+    let body = body_of(res).await;
+    assert_eq!(body["enrolled"], json!(true));
+    assert!(body["created_at"].as_str().is_some());
+
+    // ── The gate on a live voice call ──
+    // Phase 2: point the ASR URL back at the WS mock for the call itself.
+    let res = app
+        .make_request_with_token(
+            Some(&admin_token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"local_asr_url": format!("ws://{asr_addr}/asr")})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/voice?token={token}&conv=voiceprint1"
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "start", "history": [], "model": "mock:test-model"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("voice_ready"));
+
+    // Stranger embedding (cos 0 < 0.5) → asr_ignored, no interruption.
+    cmd_tx
+        .send(json!({"type": "final", "text": "今天天气怎么样", "spk": spk_b64(&[0.0, 1.0, 0.0])}))
+        .unwrap();
+    let ev = voice_recv(&mut ws).await;
+    assert_eq!(ev["type"], json!("asr_ignored"), "stranger must be gated: {ev}");
+    voice_expect_only(&mut ws, 200, &[]).await;
+
+    // Missing embedding (cloud path / short segment) → fail-open, accepted.
+    cmd_tx
+        .send(json!({"type": "final", "text": "你好，请介绍一下你自己"}))
+        .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("tts_cancel"));
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("user_speaking"));
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("asr_final"));
+
+    // Owner embedding (cos 1 ≥ 0.5) → accepted. The previous mock turn may
+    // still be streaming, so collect events until asr_final and require the
+    // confirmed-barge-in pair along the way.
+    cmd_tx
+        .send(json!({"type": "final", "text": "换个话题，今天天气怎么样", "spk": spk_b64(&[1.0, 0.0, 0.0])}))
+        .unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        let ty = ev["type"].as_str().unwrap_or("").to_string();
+        assert_ne!(ty, "asr_ignored", "owner final rejected: {ev}");
+        seen.push(ty.clone());
+        if ty == "asr_final" {
+            break;
+        }
+    }
+    assert!(seen.iter().any(|t| t == "tts_cancel"));
+    assert!(seen.iter().any(|t| t == "user_speaking"));
+    let _ = ws.close(None).await;
+
+    // DELETE removes the enrollment; the gate goes back to fail-open.
+    let res = app.make_request_with_token(Some(&token), "DELETE", "/api/voice/voiceprint", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await["enrolled"], json!(false));
+    let res = app.make_request_with_token(Some(&token), "GET", "/api/voice/voiceprint", None).await;
+    assert_eq!(body_of(res).await["enrolled"], json!(false));
+    // Deleting again is idempotent.
+    let res = app.make_request_with_token(Some(&token), "DELETE", "/api/voice/voiceprint", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Sidecar without the voiceprint model → 503 and no enrollment written.
+    embed_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let res = app
+        .make_request_with_token(
+            Some(&admin_token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"local_asr_url": format!("ws://{embed_addr}/asr")})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "POST",
+            "/api/voice/voiceprint",
+            Some(json!({"samples": [sample]})),
+        )
+        .await;
+    let status = res.status();
+    let err_body = body_of(res).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {err_body}");
+    let res = app.make_request_with_token(Some(&token), "GET", "/api/voice/voiceprint", None).await;
+    assert_eq!(body_of(res).await["enrolled"], json!(false));
+
+    asr_task.abort();
+    serve_task.abort();
+    embed_task.abort();
+}

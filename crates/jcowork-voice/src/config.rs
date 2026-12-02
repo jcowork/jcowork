@@ -39,6 +39,13 @@ pub struct VoiceConfig {
     /// Local TTS speaker id (vits-melo-tts-zh_en is multi-speaker).
     #[serde(default = "default_local_voice")]
     pub local_voice: String,
+    /// A4 voiceprint gate: an enrolled owner's final is rejected when the
+    /// cosine between the utterance embedding and the enrolled one falls
+    /// below this threshold. 0.5 is the initial value; calibrate against
+    /// real owner/bystander recordings. Overridable via
+    /// JCWORK_VOICE_SPK_THRESHOLD.
+    #[serde(default = "default_voiceprint_threshold")]
+    pub voiceprint_threshold: f32,
 }
 
 fn default_backend() -> String {
@@ -52,6 +59,9 @@ fn default_local_tts_url() -> String {
 }
 fn default_local_voice() -> String {
     "0".to_string()
+}
+fn default_voiceprint_threshold() -> f32 {
+    0.5
 }
 
 impl VoiceConfig {
@@ -84,6 +94,10 @@ impl VoiceConfig {
         let local_tts_url =
             get("JCWORK_VOICE_LOCAL_TTS_URL").unwrap_or_else(default_local_tts_url);
         let local_voice = get("JCWORK_VOICE_LOCAL_VOICE").unwrap_or_else(default_local_voice);
+        let voiceprint_threshold = get("JCWORK_VOICE_SPK_THRESHOLD")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or_else(default_voiceprint_threshold);
         Self {
             api_key,
             workspace_id,
@@ -96,6 +110,7 @@ impl VoiceConfig {
             local_asr_url,
             local_tts_url,
             local_voice,
+            voiceprint_threshold,
         }
     }
 
@@ -160,6 +175,7 @@ mod tests {
         assert_eq!(cfg.local_asr_url, "ws://127.0.0.1:50061/asr");
         assert_eq!(cfg.local_tts_url, "ws://127.0.0.1:50061/tts");
         assert_eq!(cfg.local_voice, "0");
+        assert_eq!(cfg.voiceprint_threshold, 0.5);
         assert_eq!(cfg.asr_model, "qwen3.8-omni-flash-realtime");
         assert_eq!(cfg.tts_model, "qwen-audio-3.1-tts-plus");
         assert_eq!(cfg.tts_voice, "longanlingxin_v3.1");
@@ -235,6 +251,17 @@ mod tests {
     }
 
     #[test]
+    fn voiceprint_threshold_env_override() {
+        let cfg = resolve_with(&[("JCWORK_VOICE_SPK_THRESHOLD", "0.62")]);
+        assert_eq!(cfg.voiceprint_threshold, 0.62);
+        // Garbage / out-of-range values keep the default.
+        for bad in ["abc", "-0.1", "1.5", "nan"] {
+            let cfg = resolve_with(&[("JCWORK_VOICE_SPK_THRESHOLD", bad)]);
+            assert_eq!(cfg.voiceprint_threshold, 0.5, "bad value {bad}");
+        }
+    }
+
+    #[test]
     fn stored_json_without_backend_fields_still_parses() {
         // Configs persisted before the local backend existed must keep
         // working: serde defaults fill the new fields.
@@ -242,6 +269,7 @@ mod tests {
         let cfg: VoiceConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(cfg.backend, "cloud");
         assert_eq!(cfg.local_asr_url, "ws://127.0.0.1:50061/asr");
+        assert_eq!(cfg.voiceprint_threshold, 0.5);
         assert!(cfg.cloud_configured());
     }
 }

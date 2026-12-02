@@ -37,6 +37,7 @@ pub(crate) mod rsi;
 pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod upload;
+pub(crate) mod voiceprint_api;
 pub(crate) mod workspace;
 
 /// Re-exported because `AppState` exposes the service; integration tests use
@@ -595,6 +596,13 @@ pub fn build_router(state: AppState) -> Router {
         // Full-duplex voice call channel
         .route("/api/voice", get(voice_upgrade))
         .route("/api/voice/config", get(voice_config))
+        // A4 voiceprint enrollment (normal user, not admin)
+        .route(
+            "/api/voice/voiceprint",
+            get(voiceprint_api::get_voiceprint)
+                .post(voiceprint_api::enroll_voiceprint)
+                .delete(voiceprint_api::delete_voiceprint),
+        )
         // Admin (super-user) user management
         .route("/api/admin/users", get(admin_users::list_users))
         .route("/api/admin/mail", get(admin_mail::get_mail_config).put(admin_mail::update_mail_config).delete(admin_mail::delete_mail_config))

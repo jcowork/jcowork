@@ -6,6 +6,7 @@
 //! the cloud Omni client so the gateway orchestration is backend-agnostic.
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -69,6 +70,7 @@ impl LocalAsrClient {
                     }),
                     "final" => Some(AsrEvent::TranscriptCompleted {
                         transcript: v["text"].as_str().unwrap_or("").to_string(),
+                        speaker: parse_spk(&v["spk"]),
                     }),
                     "error" => Some(AsrEvent::Error(
                         v["message"].as_str().unwrap_or("unknown local ASR error").to_string(),
@@ -94,6 +96,27 @@ impl LocalAsrClient {
             return;
         }
         let _ = self.cmd_tx.try_send(Message::Binary(pcm.to_vec().into()));
+    }
+}
+
+/// Decode the sidecar's base64 little-endian float32 speaker embedding
+/// (A4 voiceprint). Anything malformed or non-finite yields None so the
+/// gateway's voiceprint gate fails open instead of rejecting the utterance.
+fn parse_spk(v: &serde_json::Value) -> Option<Vec<f32>> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(v.as_str()?)
+        .ok()?;
+    if raw.is_empty() || raw.len() % 4 != 0 {
+        return None;
+    }
+    let emb: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if emb.iter().all(|x| x.is_finite()) {
+        Some(emb)
+    } else {
+        None
     }
 }
 
@@ -130,7 +153,7 @@ mod tests {
             serde_json::json!({"type": "ready"}),
             serde_json::json!({"type": "speech_started"}),
             serde_json::json!({"type": "partial", "text": "今天", "stash": "天气"}),
-            serde_json::json!({"type": "final", "text": "今天天气怎么样"}),
+            serde_json::json!({"type": "final", "text": "今天天气怎么样", "spk": spk_b64(&[0.6, 0.8])}),
         ])
         .await;
         let (client, mut rx) = LocalAsrClient::connect(&url).await.unwrap();
@@ -144,8 +167,9 @@ mod tests {
             other => panic!("unexpected event: {:?}", other),
         }
         match rx.recv().await {
-            Some(AsrEvent::TranscriptCompleted { transcript }) => {
+            Some(AsrEvent::TranscriptCompleted { transcript, speaker }) => {
                 assert_eq!(transcript, "今天天气怎么样");
+                assert_eq!(speaker, Some(vec![0.6, 0.8]));
             }
             other => panic!("unexpected event: {:?}", other),
         }
@@ -164,5 +188,24 @@ mod tests {
         // Port 1 is reserved and nothing listens there.
         let err = LocalAsrClient::connect("ws://127.0.0.1:1/asr").await;
         assert!(err.is_err());
+    }
+
+    fn spk_b64(emb: &[f32]) -> String {
+        let bytes: Vec<u8> = emb.iter().flat_map(|x| x.to_le_bytes()).collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn spk_parsing_is_fail_open() {
+        // Well-formed embedding round-trips.
+        let emb = vec![0.1f32, -0.5, 0.9];
+        assert_eq!(parse_spk(&serde_json::json!(spk_b64(&emb))), Some(emb));
+        // Missing / non-string / bad base64 / truncated / non-finite → None.
+        assert_eq!(parse_spk(&serde_json::Value::Null), None);
+        assert_eq!(parse_spk(&serde_json::json!(123)), None);
+        assert_eq!(parse_spk(&serde_json::json!("!!!")), None);
+        assert_eq!(parse_spk(&serde_json::json!(spk_b64(&[0.1])[..5])), None);
+        assert_eq!(parse_spk(&serde_json::json!(spk_b64(&[f32::NAN]))), None);
+        assert_eq!(parse_spk(&serde_json::json!("")), None);
     }
 }

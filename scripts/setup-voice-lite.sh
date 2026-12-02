@@ -75,6 +75,27 @@ fetch_extract "${RELEASE_BASE}/asr-models/${ASR_NAME}.tar.bz2" "${ASR_NAME}"
 fetch_extract "${RELEASE_BASE}/asr-models/${ASR_FALLBACK_NAME}.tar.bz2" "${ASR_FALLBACK_NAME}"
 fetch_extract "${RELEASE_BASE}/tts-models/${TTS_NAME}.tar.bz2" "${TTS_NAME}"
 
+# A4 voiceprint: 3D-Speaker CAM++ zh (sherpa-onnx export, ~28 MB, CPU real
+# time). NOTE: the upstream release tag really is misspelled "recongition".
+SPK_NAME="3dspeaker-campplus-zh"
+SPK_ONNX="3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+if [ -f "${MODELS_DIR}/${SPK_NAME}/model.onnx" ]; then
+    echo "Model ${SPK_NAME} already present — skipping."
+else
+    echo "Downloading ${SPK_NAME} (CAM++ zh voiceprint, ~28 MB) ..."
+    mkdir -p "${MODELS_DIR}/${SPK_NAME}"
+    SPK_TMP="${MODELS_DIR}/${SPK_NAME}/model.onnx.tmp"
+    if ! curl -fL --retry 3 --connect-timeout 15 -o "${SPK_TMP}" \
+        "${RELEASE_BASE}/speaker-recongition-models/${SPK_ONNX}"; then
+        # GitHub's CDN is unreachable from some networks; hf-mirror carries
+        # the same sherpa-onnx export.
+        rm -f "${SPK_TMP}"
+        curl -fL --retry 3 -o "${SPK_TMP}" \
+            "https://hf-mirror.com/kkk4oru/campplus-sv-zh-cn-16k-common-onnx/resolve/main/model.onnx"
+    fi
+    mv "${SPK_TMP}" "${MODELS_DIR}/${SPK_NAME}/model.onnx"
+fi
+
 # Qwen3-ASR (MLX) only runs on Apple Silicon; other platforms keep sherpa ASR.
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     if [ -f "${MODELS_DIR}/${QWEN_NAME}/config.json" ]; then
