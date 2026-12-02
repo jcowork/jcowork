@@ -104,14 +104,17 @@ const PREVIEW_PAGE_SIZE = 30000;
 
 /**
  * Inject a script into HTML content that overrides `fetch()` to resolve
- * relative URLs against the workspace download API. Used only for iframe
- * srcDoc rendering — the stored content stays clean.
+ * relative URLs against the workspace download API, and exposes a save hook
+ * (`__fcSaveHtml`) so embedded flow-canvas editors can write edits back to the
+ * workspace file. Used only for iframe srcDoc rendering — the stored content
+ * stays clean (the editor strips `script[data-fc-host]` when serializing).
  */
 function injectWorkspaceFetch(html: string, filePath: string, token: string): string {
   const dir = filePath.includes('/') ? filePath.substring(0, filePath.lastIndexOf('/')) : '';
-  const script = `<script>
+  const script = `<script data-fc-host>
 (function() {
   var __dir = ${JSON.stringify(dir)};
+  var __path = ${JSON.stringify(filePath)};
   var __token = ${JSON.stringify(token)};
   var __apiBase = ${JSON.stringify(API_BASE)};
   var __orig = window.fetch;
@@ -128,6 +131,19 @@ function injectWorkspaceFetch(html: string, filePath: string, token: string): st
       u = __apiBase + '/api/workspace/download?path=' + encodeURIComponent(__resolve(u)) + '&token=' + encodeURIComponent(__token);
     }
     return __xo.apply(this, arguments);
+  };
+  window.__fcSaveHtml = function(html) {
+    return __orig.call(window, __apiBase + '/api/workspace/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + __token },
+      body: JSON.stringify({ path: __path, content: html })
+    }).then(function(r) {
+      if (r.ok) {
+        try { window.parent.dispatchEvent(new CustomEvent('fc-html-saved', { detail: { path: __path, html: html } })); } catch (e) {}
+        return true;
+      }
+      return false;
+    }).catch(function() { return false; });
   };
 })();
 </script>`;
@@ -211,6 +227,19 @@ export default function Documents({ userId, token }: DocumentsProps) {
     const onResize = () => setTreeWidth(w => clampTreeWidth(w));
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Flow-canvas editors inside the HTML preview save via the injected hook,
+  // which reports back here so the preview/source view stay in sync.
+  const previewPathRef = useRef<string | null>(null);
+  useEffect(() => { previewPathRef.current = previewPath; }, [previewPath]);
+  useEffect(() => {
+    const onFcSaved = (e: Event) => {
+      const d = (e as CustomEvent).detail as { path?: string; html?: string } | null;
+      if (d && d.html && d.path === previewPathRef.current) setPreviewContent(d.html);
+    };
+    window.addEventListener('fc-html-saved', onFcSaved);
+    return () => window.removeEventListener('fc-html-saved', onFcSaved);
   }, []);
 
   useEffect(() => {

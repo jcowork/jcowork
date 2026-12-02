@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>流程图画板参考模板</title>
+  <style>
+    body { font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; line-height: 1.8; max-width: 960px; margin: 0 auto; padding: 24px 20px 60px; color: #334155; background: #f1f5f9; }
+    h1 { color: #0f172a; font-size: 26px; }
+    h2 { color: #1e3a8a; font-size: 18px; margin-top: 36px; }
+    p.note { font-size: 13px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <h1>流程图画板 · 参考模板</h1>
+  <p class="note">
+    本文件演示「流程图画板」技能的标准用法：每张图一个 JSON 数据块，文档末尾内联一次画板脚本。
+    生成的正式文档必须把 <code>flow_canvas.js</code> 的完整内容原样内联到
+    <code>&lt;script&gt;…&lt;/script&gt;</code> 中（本模板为了便于维护使用外链，仅供本地预览）。
+    图支持：拖拽节点、双击改文字、增删节点/连线、撤销重做、缩放平移、保存 HTML、导出 PNG/JSON。
+  </p>
+
+  <h2>示例一：订单退款流程</h2>
+  <script type="application/json" data-flow-canvas data-id="refund-flow" data-title="订单退款流程" data-height="560">
+  {
+    "title": "订单退款流程",
+    "nodes": [
+      { "id": "start",  "label": "用户发起退款", "shape": "ellipse", "x": 340, "y": 20,  "w": 160, "h": 56 },
+      { "id": "check",  "label": "校验订单状态", "shape": "rounded", "x": 340, "y": 130, "w": 160, "h": 56 },
+      { "id": "gate",   "label": "是否在 7 天\n无理由期内？", "shape": "diamond", "x": 330, "y": 240, "w": 180, "h": 90 },
+      { "id": "auto",   "label": "系统自动审核", "shape": "rounded", "x": 100, "y": 390, "w": 160, "h": 56 },
+      { "id": "manual", "label": "转人工客服审核", "shape": "rounded", "x": 580, "y": 390, "w": 170, "h": 56 },
+      { "id": "pay",    "label": "原路退回款项", "shape": "para",    "x": 340, "y": 500, "w": 170, "h": 56 },
+      { "id": "done",   "label": "退款完成",     "shape": "ellipse", "x": 350, "y": 610, "w": 150, "h": 56 }
+    ],
+    "edges": [
+      { "id": "e1", "from": "start",  "to": "check" },
+      { "id": "e2", "from": "check",  "to": "gate" },
+      { "id": "e3", "from": "gate",   "to": "auto",   "label": "是" },
+      { "id": "e4", "from": "gate",   "to": "manual", "label": "否" },
+      { "id": "e5", "from": "auto",   "to": "pay" },
+      { "id": "e6", "from": "manual", "to": "pay",    "label": "审核通过", "dashed": true },
+      { "id": "e7", "from": "pay",    "to": "done" }
+    ]
+  }
+  </script>
+
+  <h2>示例二：服务调用链（同一文档支持多张图）</h2>
+  <script type="application/json" data-flow-canvas data-id="call-chain" data-title="服务调用链" data-height="360">
+  {
+    "title": "服务调用链",
+    "nodes": [
+      { "id": "web",  "label": "Web 前端",   "shape": "rect",    "x": 40,  "y": 120, "w": 140, "h": 56 },
+      { "id": "gw",   "label": "API 网关",   "shape": "rect",    "x": 260, "y": 120, "w": 140, "h": 56 },
+      { "id": "agent","label": "Agent 服务", "shape": "rounded", "x": 480, "y": 120, "w": 150, "h": 56 },
+      { "id": "llm",  "label": "LLM",        "shape": "ellipse", "x": 710, "y": 60,  "w": 120, "h": 52 },
+      { "id": "db",   "label": "SQLite",     "shape": "para",    "x": 710, "y": 190, "w": 130, "h": 52 }
+    ],
+    "edges": [
+      { "id": "c1", "from": "web",   "to": "gw",    "label": "HTTPS" },
+      { "id": "c2", "from": "gw",    "to": "agent", "label": "WS" },
+      { "id": "c3", "from": "agent", "to": "llm" },
+      { "id": "c4", "from": "agent", "to": "db" }
+    ]
+  }
+  </script>
+
+  <!-- 正式生成的文档中：此处必须原样内联 flow_canvas.js 的全部内容（单文件自包含，零外部依赖） -->
+  <script src="flow_canvas.js"></script>
+</body>
+</html>

@@ -399,6 +399,53 @@ When creating an HTML document, follow this structure:
 - 数据库尚未上传任何 Excel 时，引导用户去文档页面上传 .xlsx/.xls 文件。"#,
     },
     BuiltinSkill {
+        id: "builtin:flow_canvas",
+        name: "流程图画板",
+        description: "生成的 HTML 文档中的流程图自带可编辑画板：拖拽节点、双击改文字、增删连线、撤销重做，修改可保存回 HTML 文件。",
+        hidden: false,
+        content: concat!(r#"## Skill: 流程图画板 — Editable Flowchart Canvas
+
+启用本技能后，你生成的**任何 HTML 文档中的流程图 / 架构图 / 框图 / 步骤图**都必须用下方的「可编辑画板」渲染，让用户可以直接在网页里手动修改并保存，**禁止**再手写静态 div/SVG 流程图。
+
+### 工作流程
+1. 先把图建模成 JSON 数据（节点 nodes + 连线 edges），见下方数据格式。
+2. 在 HTML 中每张图放一个数据块：
+   `<script type="application/json" data-flow-canvas data-id="唯一id" data-title="图标题" data-height="560">{…JSON…}</script>`
+3. 在 `</body>` 前把本技能末尾的「画板脚本」**整份原样内联**到一个 `<script>…</script>` 标签里。每份文档只内联一次，多张图共用；画板会自动在每个数据块后挂载编辑器。
+4. 文档其余部分（标题、正文、表格等）照常撰写，画板只负责图。
+
+### 数据格式
+```json
+{
+  "title": "订单退款流程",
+  "nodes": [
+    { "id": "start", "label": "开始", "shape": "ellipse", "x": 340, "y": 20, "w": 150, "h": 56 },
+    { "id": "gate", "label": "是否满足条件？", "shape": "diamond", "x": 330, "y": 130, "w": 180, "h": 90 },
+    { "id": "do", "label": "执行处理", "shape": "rounded", "x": 340, "y": 280, "w": 160, "h": 56 }
+  ],
+  "edges": [
+    { "id": "e1", "from": "start", "to": "gate" },
+    { "id": "e2", "from": "gate", "to": "do", "label": "是" }
+  ]
+}
+```
+- `shape`：`rounded`(过程，默认) / `rect`(矩形模块) / `diamond`(判断分支) / `ellipse`(开始/结束) / `para`(输入/输出)。可选 `fill`/`stroke`/`text` 覆盖配色。
+- `edges` 可选 `label`（分支条件如"是/否"）和 `dashed: true`（虚线）。
+- 坐标：x/y 是节点左上角，单位 px。布局建议：纵向流程上下间距 100–130，横向分支左右间距 220–260；判断节点用 diamond 且分支边必须带 label；节点文字逐字保留用户内容，可用 \n 换行。
+- 初始坐标认真排布，保证打开即美观；`data-height` 按图高度设置（默认 520）。
+
+### 硬性规则
+- 画板脚本**一字不改、不精简、不重实现**，整份复制进 `<script>` 标签；不得外链（文档必须单文件自包含）。
+- 多个图时 `data-id` 必须互不相同。
+- 修改已有画板文档时：先 file_read，只更新对应 JSON 数据块，脚本保持原样；不要破坏用户已保存的编辑（数据块里的 rev/savedAt 字段保留或递增）。
+- 用户在网页里点「保存」：在系统文档预览中会直接写回工作区文件；独立打开时下载更新后的 HTML。用户把导出的 JSON 发给你时，将其合并进数据块后 file_write 回工作区。
+- 交付时告知用户：图可拖拽节点、双击改文字、从节点圆点拖出连线、Ctrl+Z 撤销，修改会自动暂存并可点「保存」持久化。
+
+### 画板脚本（原样复制到 <script> 标签内，勿做任何修改）
+```js
+"#, include_str!("../assets/flow_canvas.js"), "```\n"),
+    },
+    BuiltinSkill {
         id: "builtin:image_to_html",
         name: "图片转HTML",
         description: "用户明确要求时，将上传的图片（框图、流程图、界面截图、文档图片等）转换为高保真 HTML；普通图片问答直接基于图片回答，不经过本技能。",
