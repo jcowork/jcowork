@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>流程图画板参考模板</title>
+  <title>画板参考模板</title>
   <style>
     body { font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; line-height: 1.8; max-width: 960px; margin: 0 auto; padding: 24px 20px 60px; color: #334155; background: #f1f5f9; }
     h1 { color: #0f172a; font-size: 26px; }
@@ -34,14 +34,15 @@
   </style>
 </head>
 <body>
-  <h1>流程图画板 · 参考模板</h1>
+  <h1>画板 · 参考模板</h1>
   <p class="note">
-    本文件演示「流程图画板」技能的标准用法：每张图一个 JSON 数据块，文档末尾内联一次画板脚本。
+    本文件演示「画板」技能（对标飞书画板）的标准用法：每张图/白板一个 JSON 数据块，文档末尾内联一次画板脚本。
     画板默认只读展示（无工具栏/提示）；鼠标悬停到图上，右上角出现「编辑」，点击后才进入编辑模式，点「完成」回只读。
     生成的正式文档必须把 <code>flow_canvas.js</code> 的完整内容原样内联到
     <code>&lt;script&gt;…&lt;/script&gt;</code> 中（本模板为了便于维护使用外链，仅供本地预览）。
-    流程图支持：拖拽节点、双击改文字、增删节点/连线、撤销重做、缩放平移；趋势图支持：拖点改值、增删数据点/系列；
-    两者均可保存 HTML、导出 PNG/JSON。
+    白板能力：形状库/便签/文本/手绘笔/橡皮/图片/连线线型/框选多选/对齐分布/层级/复制/样式面板；
+    流程图支持拖拽节点、双击改文字、增删节点/连线；趋势图支持拖点改值、增删数据点/系列；
+    均可保存 HTML、导出 PNG/JSON。
   </p>
 
   <h2>示例一：订单退款流程</h2>
@@ -225,6 +226,30 @@
     fitStage();
     go(0);
   })();
+  </script>
+
+  <h2>示例五：白板（便签 + 文本 + 手绘 + 形状 + 折线双箭头，对标飞书画板）</h2>
+  <p class="note">
+    自由布局白板：sticky 便签墙、text 自由标题、stroke 手绘圈注、几何形状与 elbow/both 连线混排。
+    编辑态可框选多选后组拖拽/对齐/复制，画笔（P）继续手绘、橡皮（E）擦除。
+  </p>
+  <script type="application/json" data-flow-canvas data-id="board-demo" data-title="产品头脑风暴白板" data-height="520">
+  {
+    "nodes": [
+      { "id": "bt", "shape": "text", "label": "Q4 增长头脑风暴", "fontSize": 24, "x": 40, "y": 16, "w": 320, "h": 40 },
+      { "id": "s1", "shape": "sticky", "label": "拉新：渠道投放\n预算 +20%", "fill": "#fef9c3", "x": 60, "y": 90, "w": 160, "h": 160 },
+      { "id": "s2", "shape": "sticky", "label": "留存：签到体系\n次留目标 45%", "fill": "#fce7f3", "x": 260, "y": 90, "w": 160, "h": 160 },
+      { "id": "s3", "shape": "sticky", "label": "变现：会员订阅\nARPU +15%", "fill": "#dbeafe", "x": 460, "y": 90, "w": 160, "h": 160 },
+      { "id": "goal", "shape": "hex", "label": "北极星：MAU", "x": 280, "y": 320, "w": 160, "h": 90 },
+      { "id": "risk", "shape": "triangle", "label": "风险：获客成本", "x": 560, "y": 320, "w": 150, "h": 90 },
+      { "id": "circle", "shape": "stroke", "stroke": "#e11d48", "strokeWidth": 3, "points": [[250, 310], [300, 296], [380, 292], [440, 306], [452, 350], [430, 402], [360, 420], [290, 414], [248, 380], [244, 340], [252, 314]] }
+    ],
+    "edges": [
+      { "id": "be1", "from": "s1", "to": "goal", "line": "elbow", "label": "贡献" },
+      { "id": "be2", "from": "s2", "to": "goal", "line": "elbow" },
+      { "id": "be3", "from": "goal", "to": "risk", "line": "straight", "arrow": "both", "stroke": "#e11d48", "label": "权衡" }
+    ]
+  }
   </script>
 </body>
 </html>

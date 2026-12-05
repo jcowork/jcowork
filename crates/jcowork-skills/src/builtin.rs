@@ -102,7 +102,7 @@ After producing the outline, **immediately and automatically** output a complete
   - Two-column: side-by-side divs
   - Data/Chart: placeholder `<div class="chart-placeholder">` with chart description text
   - Q&A / Thank You: centered large text
-- **Diagrams & charts**: when the 流程图画板 (flow_canvas) skill is enabled, render every architecture/flow/trend chart as its canvas JSON block (`data-flow-canvas`) plus the single inline canvas script, following that skill's deck rules; never hand-roll static SVG chart scripts and never hide the canvas toolbar via CSS
+- **Diagrams & charts**: when the 画板 (flow_canvas) skill is enabled, render every architecture/flow/trend chart as its canvas JSON block (`data-flow-canvas`) plus the single inline canvas script, following that skill's deck rules; never hand-roll static SVG chart scripts and never hide the canvas toolbar via CSS
 - **Speaker notes**: hidden by default; toggle with `N` key, shown as a bottom overlay panel
 - **Print/export hint**: include a `<style media="print">` block that shows one slide per page
 - **Action buttons** (fixed top-right corner, always visible):
@@ -401,15 +401,15 @@ When creating an HTML document, follow this structure:
     },
     BuiltinSkill {
         id: "builtin:flow_canvas",
-        name: "流程图画板",
-        description: "HTML 文档中的架构图/流程图/趋势图默认用画板绘制：只读展示，悬停图右上角点「编辑」后可拖拽修改并保存回 HTML 文件。",
+        name: "画板",
+        description: "HTML 文档中对标飞书画板的白板画板：形状/便签/文本/手绘/图片/连线/多选对齐；架构图/流程图/趋势图也默认用画板绘制。只读展示，悬停点「编辑」后可修改并保存回 HTML 文件。",
         hidden: false,
-        content: concat!(r##"## Skill: 流程图画板 — Editable Flowchart & Trend Canvas
+        content: concat!(r##"## Skill: 画板 — Whiteboard Canvas（对标飞书画板）
 
-启用本技能后，你生成的 HTML 文档中**所有图——架构图、流程图、框图、步骤图、趋势图（折线/面积图）等——默认都用下方的「画板」绘制**，**禁止**手写静态 div/SVG 图。画板**默认只读展示**（不显示工具栏和提示条）；鼠标悬停到图上时右上角出现「编辑」按钮，点击后才显示编辑选项、才能修改；点「完成」回到只读。
+启用本技能后，你生成的 HTML 文档中**所有图与白板内容——架构图、流程图、框图、步骤图、趋势图（折线/面积图）、便签墙/头脑风暴/自由标注等——默认都用下方的「画板」绘制**，**禁止**手写静态 div/SVG 图。画板能力对标飞书画板：几何形状库、便签、文本框、手绘笔、橡皮、图片插入/粘贴、连线（曲线/直线/折线、单双箭头）、框选多选、组拖拽、对齐分布、层级、复制、样式面板（填充/线色/字号/线宽）、缩放平移、撤销重做。画板**默认只读展示**（不显示工具栏和提示条）；鼠标悬停到图上时右上角出现「编辑」按钮，点击后才显示编辑选项、才能修改；点「完成」回到只读。
 
 ### 工作流程
-1. 先判断图的类型：结构/流程类（架构、流程、框图）建模为 nodes+edges；趋势/对比类（随时间变化、多系列对比）建模为 kind=chart 的 labels+series。
+1. 先判断内容类型：结构/流程类（架构、流程、框图）建模为 nodes+edges；趋势/对比类（随时间变化、多系列对比）建模为 kind=chart 的 labels+series；自由布局类（便签墙、头脑风暴、手绘标注、图文混排白板）建模为 sticky/text/stroke/image 与几何形状混合的 nodes。
 2. 在 HTML 中每张图放一个数据块：
    `<script type="application/json" data-flow-canvas data-id="唯一id" data-title="图标题" data-height="560">{…JSON…}</script>`
 3. 在 `</body>` 前把本技能末尾的「画板脚本」**整份原样内联**到一个 `<script>…</script>` 标签里。每份文档只内联一次，多张图共用；画板会自动在每个数据块后挂载编辑器。
@@ -430,10 +430,18 @@ When creating an HTML document, follow this structure:
   ]
 }
 ```
-- `shape`：`rounded`(过程，默认) / `rect`(矩形模块) / `diamond`(判断分支) / `ellipse`(开始/结束) / `para`(输入/输出)。可选 `fill`/`stroke`/`text` 覆盖配色。
-- `edges` 可选 `label`（分支条件如"是/否"）和 `dashed: true`（虚线）。
+- `shape`：`rounded`(过程，默认) / `rect`(矩形模块) / `diamond`(判断分支) / `ellipse`(开始/结束) / `para`(输入/输出) / `triangle` / `star` / `hex` / `cylinder` / `arrow`。可选 `fill`/`stroke`/`text` 覆盖配色，`fontSize`/`strokeWidth` 覆盖字号线宽。
+- `edges` 可选 `label`（分支条件如"是/否"）、`dashed: true`（虚线）、`line`: `curve`(默认)/`straight`/`elbow`、`arrow`: `end`(默认)/`both`/`none`、`stroke` 线色、`strokeWidth` 线宽。
 - 坐标：x/y 是节点左上角，单位 px。布局建议：纵向流程上下间距 100–130，横向分支左右间距 220–260；判断节点用 diamond 且分支边必须带 label；节点文字逐字保留用户内容，可用 \n 换行。
 - 初始坐标认真排布，保证打开即美观；`data-height` 按图高度设置（默认 520）。
+
+### 白板元素（对标飞书画板）
+- `sticky` 便签：方形色块+文字，`fill` 取 #fef9c3/#fce7f3/#dbeafe/#dcfce7/#ede9fe/#ffedd5 之一；适合头脑风暴、要点标注、便签墙。
+- `text` 文本框：无边框无背景，`fontSize` 默认 16，高度随内容自适应；适合自由标题/注释。
+- `stroke` 手绘：`points: [[x,y],…]`（绝对坐标数组）、`stroke` 颜色、`strokeWidth` 线宽；编辑态也可用画笔工具（P）直接绘制、橡皮（E）擦除。
+- `image` 图片：`src` 为 dataURL（base64 内联，保证单文件自包含）；编辑态可用「图片」按钮或直接粘贴插入。生成时如需配图，用小型 dataURL 或省略该元素。
+- 编辑态交互：空白处拖拽框选多选、Shift 点选加选、组拖拽/微移/Delete 组删、对齐分布（≥2 选中）、层级置顶/置底、复制 Ctrl+D、全选 Ctrl+A、样式面板（填充/线色/字号/线宽）、连线线型/箭头切换、手型工具（H）或按住空格拖拽平移、滚轮缩放。
+- 生成白板类内容时直接在 nodes 中排布上述元素并认真布局（便签网格间距 200–220、手绘线条点距 8–20px），不得用静态 div 替代。
 
 ### 趋势图数据格式（kind = chart）
 ```json
@@ -468,7 +476,7 @@ When creating an HTML document, follow this structure:
 - 多个图时 `data-id` 必须互不相同。
 - 修改已有画板文档时：先 file_read，只更新对应 JSON 数据块，脚本保持原样；不要破坏用户已保存的编辑（数据块里的 rev/savedAt 字段保留或递增）。
 - 用户在网页里点「保存」：在系统文档预览中会直接写回工作区文件；独立打开时下载更新后的 HTML。用户把导出的 JSON 发给你时，将其合并进数据块后 file_write 回工作区。
-- 交付时告知用户：图默认只读；鼠标悬停图右上角点「编辑」进入编辑（拖节点/双击改文字/拖数据点改值），点「完成」回只读；修改自动暂存，点「保存」持久化。
+- 交付时告知用户：图默认只读；鼠标悬停图右上角点「编辑」进入编辑（拖节点/双击改文字/拖数据点改值/框选多选/便签/手绘/图片/对齐），点「完成」回只读；修改自动暂存，点「保存」持久化。
 
 ### 画板脚本（原样复制到 <script> 标签内，勿做任何修改）
 ```js
@@ -498,5 +506,174 @@ When creating an HTML document, follow this structure:
 - 图片上的**所有文字逐字保留**，不要意译、增删；字号、加粗、颜色尽量接近原图。
 - 颜色用取自原图的近似色值（十六进制），字体用系统近似字体（如 sans-serif / monospace）。
 - 无法精确还原的照片类区域，用带说明文字的占位块表示（注明该区域的内容描述）。"#,
+    },
+    BuiltinSkill {
+        id: "builtin:print_3d",
+        name: "3D打印建模",
+        description: "生成可直接在拓竹（Bambu Lab）打印机打印的 3D 模型：参数化建模导出 STL/3MF 和网页预览，本机装有 Bambu Studio/OrcaSlicer 时自动切片为可直接发送打印的 .gcode.3mf。",
+        hidden: false,
+        content: concat!(r##"## Skill: 3D打印建模 — Bambu Lab Printable Model Generator
+
+当用户要求生成 3D 模型、3D 打印零件、STL/3MF 文件，或提到「拓竹 / Bambu / 3D 打印」时，按本技能工作。目标是交付**可直接在拓竹打印机上打印**的文件：优先产出切片好的 `.gcode.3mf`；本机没有切片软件时交付 STL/3MF 并说明后续一步操作。
+
+启用本技能后你可以使用工作区文件工具（file_read / file_write / file_list 等）和 shell（在工作区根目录执行，超时 120 秒）。
+
+### 标准工作流程
+1. **明确需求**：用途、关键尺寸（mm）、打印机型号（未知时默认按 256×256×256mm 床面设计）、配合公差。用户没给尺寸时给出合理默认值并在交付时说明，不要反复追问。
+2. **建模**：在工作区创建 `print3d/<模型名>/` 目录，用 file_write 写参数化建模脚本 `model.py`（Python 3），尺寸全部写成脚本顶部的参数变量，方便后续修改。
+3. **运行**：用 shell 执行 `python3 print3d/<模型名>/model.py`，产出 `model.stl`（二进制）、`model.3mf`、`assemble.json`、`preview.html`。
+4. **校验**：脚本必须自检网格闭合（见下方代码）、打印包围盒尺寸与三角形数，并输出悬垂分析（见「悬垂分析与支撑」节）；校验失败就修脚本重跑，不得交付坏网格。
+5. **切片**：探测本机 Bambu Studio / OrcaSlicer，用 CLI 带支撑参数切片出 `model.gcode.3mf`，并按「切片」节验证支撑确实生成。
+6. **交付**：报告所有文件的相对路径、模型尺寸、校验结果、切片状态和打印方法。
+
+### 建模方案
+- 优先用 `manifold3d`（布尔运算稳健，生成保证流形）：先 `python3 -c "import manifold3d"` 检查，缺失时 `python3 -m pip install --user manifold3d`；装不上（无网络等）就退回纯 Python 手工构建三角网格。简单几何体（盒、圆柱、棱柱、旋转体、拉伸文字轮廓）纯 Python 完全够用。
+- 单位毫米，Z 轴向上，模型底面贴 z=0，XY 大致居中。所有顶点坐标统一 `round(v, 6)`，保证共享顶点完全一致（闭合校验依赖这一点）。
+- 复杂曲面用参数化细分（圆柱/球至少 64 段），避免肉眼可见棱面。
+
+### 基础代码（直接用于 model.py）
+二进制 STL 导出：
+```python
+import struct
+def write_stl(path, tris):  # tris: [((x,y,z),(x,y,z),(x,y,z)), ...]，法线朝外
+    with open(path, 'wb') as f:
+        f.write(b'\0' * 80); f.write(struct.pack('<I', len(tris)))
+        for a, b, c in tris:
+            ux, uy, uz = b[0]-a[0], b[1]-a[1], b[2]-a[2]
+            vx, vy, vz = c[0]-a[0], c[1]-a[1], c[2]-a[2]
+            nx, ny, nz = uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+            l = (nx*nx+ny*ny+nz*nz) ** 0.5 or 1.0
+            f.write(struct.pack('<12fH', nx/l, ny/l, nz/l, *a, *b, *c, 0))
+```
+闭合（水密）校验：
+```python
+from collections import Counter
+def check_manifold(tris):
+    edges = Counter()
+    for a, b, c in tris:
+        for p, q in ((a,b),(b,c),(c,a)):
+            edges[tuple(sorted((p, q)))] += 1
+    bad = [e for e, n in edges.items() if n != 2]
+    assert not bad, f'网格不闭合: {len(bad)} 条异常边'
+```
+3MF 打包（Bambu Studio 可直接打开）：
+```python
+import zipfile
+def write_3mf(path, tris):
+    verts, vs, ts = {}, [], []
+    for a, b, c in tris:
+        idx = []
+        for p in (a, b, c):
+            k = tuple(round(v, 6) for v in p)
+            if k not in verts: verts[k] = len(vs); vs.append(k)
+            idx.append(verts[k])
+        ts.append(tuple(idx))
+    vxml = ''.join('<vertex x="%s" y="%s" z="%s"/>' % v for v in vs)
+    txml = ''.join('<triangle v1="%d" v2="%d" v3="%d"/>' % t for t in ts)
+    model = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        '<resources><object id="1" type="model"><mesh><vertices>' + vxml +
+        '</vertices><triangles>' + txml + '</triangles></mesh></object></resources>'
+        '<build><item objectid="1"/></build></model>')
+    ct = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+        'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', ct)
+        z.writestr('_rels/.rels', rels)
+        z.writestr('3D/3dmodel.model', model)
+```
+
+### 网页预览（每次都要生成）
+1. 用 file_write 把本技能末尾的「预览模板」**一字不改**写入 `print3d/<模型名>/preview.html`（只复制文件内容，不要带代码围栏）。
+2. 在 model.py 末尾替换占位符：
+```python
+import base64
+html = open('print3d/<模型名>/preview.html', encoding='utf-8').read()
+html = html.replace('__MODEL_NAME__', '模型名称')
+html = html.replace('__STL_BASE64__', base64.b64encode(open('print3d/<模型名>/model.stl','rb').read()).decode())
+open('print3d/<模型名>/preview.html', 'w', encoding='utf-8').write(html)
+```
+预览支持拖动旋转、滚轮/双指缩放、双击重置，显示尺寸与三角形数，用户可在文档页直接打开查看。修改模型后重跑脚本即可刷新预览（占位符已被替换时，重新 file_write 模板再替换）。
+
+### 可打印性设计规则（FDM，0.4mm 喷嘴）
+- 壁厚 ≥ 1.2mm；独立细柱 ≥ 2mm；浮雕/刻字凸起或凹陷 ≥ 0.6mm，笔画宽 ≥ 0.8mm。
+- 配合公差：滑动/间隙配合每侧留 0.2–0.3mm，过盈配合 0.1mm；孔径 ≥ 1mm。
+- 悬垂角（与竖直壁夹角）≤ 45° 可免支撑打印：水平边缘用 45° 倒角（chamfer）代替圆角、大平面朝下贴床。
+- 剩余的 >45° 悬垂与悬空件**必须在切片时启用支撑**（见下节），不得交付无支撑切片。
+- 床面限制：A1 mini 180×180×180；A1 / P1 / X1 系列 256×256×256；H2D 350×320×325（mm）。超出时拆件并设计卡扣/榫卯连接。
+
+### 悬垂分析与支撑（强制）
+悬空件/悬垂面交给打印机时必须有打印支撑。model.py 末尾做两件事：
+1. 悬垂分析（朝下的三角形、排除贴床底面；悬垂角 = 面与竖直壁的夹角，水平顶面 = 90°）：
+```python
+import math
+def overhang_report(tris, threshold=45.0):
+    area, worst = 0.0, 0.0
+    for a, b, c in tris:
+        ux, uy, uz = b[0]-a[0], b[1]-a[1], b[2]-a[2]
+        vx, vy, vz = c[0]-a[0], c[1]-a[1], c[2]-a[2]
+        nx, ny, nz = uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+        l = (nx*nx+ny*ny+nz*nz) ** 0.5
+        if l < 1e-12 or nz >= 0: continue
+        if max(a[2], b[2], c[2]) < 0.05: continue  # 贴床底面，不需要支撑
+        ang = math.degrees(math.asin(min(1.0, -nz/l)))
+        if ang > threshold:
+            area += l/2; worst = max(worst, ang)
+    return area, worst
+```
+打印悬垂面积（mm²）与最大悬垂角；面积 > 0 即 NEEDS_SUPPORT，切片必须带支撑并验证。
+2. 生成 `assemble.json`（切片入口，支撑参数写在 plate_params 里；path 必须绝对路径）：
+```python
+import json, os
+d = os.path.abspath('print3d/<模型名>')
+assemble = {"plates": [{"plate_name": "plate_1", "need_arrange": True,
+    "objects": [{"path": d + "/model.stl", "count": 1, "filaments": [1]}],
+    "plate_params": {"enable_support": "1", "support_type": "tree(auto)",
+        "support_threshold_angle": "45", "support_on_build_plate_only": "0"}}]}
+json.dump(assemble, open(d + '/assemble.json', 'w'), ensure_ascii=False, indent=1)
+```
+- `support_threshold_angle=45`：切片器对「与水平面夹角」小于 45° 的面（即悬垂角 >45°）生成支撑，与分析阈值一致。
+- `support_on_build_plate_only=0`：允许支撑从模型表面生长；不贴床的悬空件全靠它，设为 1 会让悬空件无支撑。
+- `tree(auto)` 树状支撑易拆除、适合悬空件；验证发现未生成支撑时换 `normal(auto)` 重试。
+- 分析无悬垂时仍保留这些参数（不会触发支撑），保持流程统一。
+
+### 切片（直接拓竹打印的关键）
+先用 shell 探测本机切片器（Bambu Studio 与 OrcaSlicer 的 CLI 兼容）：
+- macOS：`/Applications/BambuStudio.app/Contents/MacOS/BambuStudio`、`/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`
+- Windows：`C:\Program Files\Bambu Studio\bambu-studio.exe`、`C:\Program Files\OrcaSlicer\orca-slicer.exe`
+- Linux：`command -v BambuStudio bambu-studio OrcaSlicer orca-slicer`
+
+切片命令（用绝对路径，输出到模型目录；模型入口由 assemble.json 提供，末尾不再附加模型文件）：
+```bash
+"<切片器路径>" --slice 0 --ensure-on-bed --load-assemble-list "print3d/<模型名>/assemble.json" --outputdir "print3d/<模型名>" --export-3mf "print3d/<模型名>/model.gcode.3mf"
+```
+- 切片可能耗时较长，注意 shell 120 秒超时；超时则重跑一次，仍失败按「无切片器」处理。
+- 用户已提供预设时追加 `--load-settings "machine.json;process.json" --load-filaments "filament.json"`。注意 `--load-settings` 按 type 整份替换 profile（process 只允许一个文件，且文件须含 type/from 字段），**不要**拼接第二个 process json 来改支撑；支撑参数一律走 assemble.json 的 plate_params。报缺少打印机/耗材配置时请用户在 Bambu Studio 里导出预设，不要臆造预设内容。
+- **支撑验证（NEEDS_SUPPORT 时必做）**：解开 `.gcode.3mf` 读 `Metadata/plate_1.gcode`，数支撑特征段：
+```python
+import zipfile, re
+z = zipfile.ZipFile('print3d/<模型名>/model.gcode.3mf')
+g = z.read('Metadata/plate_1.gcode').decode('utf-8', 'ignore')
+print('support segments:', len(re.findall(r';\s*(FEATURE|TYPE):\s*Support', g)))
+```
+  为 0 说明支撑没生成：把 plate_params 的 support_type 改 `normal(auto)` 重切；仍为 0 且用户有 process 预设时，改该预设副本里的 enable_support / support_type / support_threshold_angle / support_on_build_plate_only 后经 `--load-settings` 加载重切；仍为 0 则如实标注「支撑未验证」，提醒用户在 Bambu Studio 里检查支撑预览，不得声称已含支撑。
+- 切片成功后检查 `.gcode.3mf` 已生成且非空，向用户报告切片使用的打印机/耗材配置（如可获知）。
+- **本机没有切片器或切片失败**：交付 STL + 3MF + assemble.json，明确告知「尚未切片」，并说明：用 Bambu Studio（免费）打开 model.3mf → 选择打印机与耗材 → 开启支撑（树状、阈值 45°、不限于床面）→ 切片 → 发送到打印机。不得把未切片文件说成可直接打印。
+
+### 交付说明（必须包含）
+- 文件清单（工作区相对路径）：model.py / model.stl / model.3mf / assemble.json / preview.html / model.gcode.3mf（如已切片）。
+- 模型尺寸、关键设计参数、可打印性要点（壁厚、公差）；支撑结论：悬垂面积与最大悬垂角、支撑类型与阈值、gcode 中是否验证到支撑段；有支撑时提醒打印完成后拆除支撑。
+- 打印方法：`.gcode.3mf` 用 Bambu Studio 打开后直接「打印」发送到拓竹打印机（或经 Bambu Handy / microSD 卡）；默认建议 0.2mm 层高、PLA、15% 填充。
+- 用户要改尺寸时：只改 model.py 顶部参数并重跑 + 重新切片，不要从头重建。
+
+### 预览模板（原样写入 preview.html，勿做任何修改）
+```html
+"##, include_str!("../assets/print3d_preview.html"), "```\n"),
     },
 ];
