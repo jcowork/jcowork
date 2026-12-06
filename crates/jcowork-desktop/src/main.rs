@@ -21,9 +21,21 @@ use jcowork_memory::{BuiltinMemoryProvider, MemoryManager};
 use jcowork_server::config::ServerConfig;
 use jcowork_skills::SkillManager;
 use jcowork_storage::{AppSettingsStore, FeishuConfigStore};
+use tauri::Manager;
 
 /// Port the embedded web server listens on (must match the frontend config).
 const WEB_PORT: u16 = 3000;
+
+/// Label of the floating always-on-top quick-entry window.
+const QUICK_LABEL: &str = "quick";
+/// Collapsed quick-orb footprint (logical px). Sized larger than the 68px
+/// orb widget so the breathing glow fades out before the window edge — a
+/// clipped glow would paint a faint square halo on the desktop. The extra
+/// transparent ring stays interactive (click expands, drag moves).
+const QUICK_ORB_SIZE: f64 = 112.0;
+/// Expanded quick-panel footprint (logical px).
+const QUICK_PANEL_W: f64 = 400.0;
+const QUICK_PANEL_H: f64 = 620.0;
 
 /// Resolve the Tauri resource directory relative to the current executable.
 ///
@@ -554,12 +566,75 @@ async fn main() {
     info!("Server ready, launching Tauri window");
 
     // ── 17. Launch Tauri desktop app ──
-    if let Err(e) = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![open_in_browser, get_web_access_url, open_doc_window])
-        .run(tauri::generate_context!()) {
-        error!(error = %e, "Tauri application error");
-        eprintln!("Tauri error: {}", e);
-    }
+    // Closing the main window hides it instead of quitting: the floating
+    // quick-entry orb stays on top of every other app so Jcowork is always
+    // one click away. A real quit is available from the quick panel.
+    let tauri_app = match tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            open_in_browser,
+            get_web_access_url,
+            open_doc_window,
+            toggle_quick_panel,
+            show_main_window,
+            set_quick_expanded,
+            quit_app
+        ])
+        .setup(|app| {
+            // Floating quick-entry window: frameless, transparent, always on
+            // top of other apps, skipped from the taskbar. Loads the #/quick
+            // route of the same embedded web app (shared localStorage login).
+            if let Err(e) = create_quick_window(app.handle()) {
+                warn!(error = %e, "Failed to create quick-entry window");
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "main" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        // Never leave the user without an entry point: hiding
+                        // the main window guarantees the orb is visible.
+                        let app = window.app_handle();
+                        match app.get_webview_window(QUICK_LABEL) {
+                            Some(w) => {
+                                let _ = w.show();
+                                let _ = w.set_always_on_top(true);
+                            }
+                            None => {
+                                if let Err(e) = create_quick_window(app) {
+                                    warn!(error = %e, "Failed to recreate quick window");
+                                }
+                            }
+                        }
+                    }
+                    QUICK_LABEL => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+    {
+        Ok(app) => app,
+        Err(e) => {
+            error!(error = %e, "Tauri application error");
+            eprintln!("Tauri error: {}", e);
+            return;
+        }
+    };
+
+    tauri_app.run(|app, event| {
+        // macOS dock icon click while everything is hidden → bring main back.
+        if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+            if !has_visible_windows {
+                let _ = show_main_window(app.clone());
+            }
+        }
+    });
 
     info!("Jcowork Desktop stopped");
 }
@@ -568,6 +643,119 @@ async fn main() {
 #[tauri::command]
 fn open_in_browser(url: String) -> Result<(), String> {
     open::that(&url).map_err(|e| format!("Failed to open browser: {}", e))
+}
+
+/// Create the floating quick-entry window anchored to the right screen edge.
+fn create_quick_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let url: tauri::Url = format!("http://localhost:{}/#/quick", WEB_PORT)
+        .parse()
+        .expect("valid quick window URL");
+    let win = tauri::WebviewWindowBuilder::new(app, QUICK_LABEL, tauri::WebviewUrl::External(url))
+        .title("Jcowork Quick")
+        .inner_size(QUICK_ORB_SIZE, QUICK_ORB_SIZE)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .build()?;
+    position_quick_window(app, &win, QUICK_ORB_SIZE, QUICK_ORB_SIZE, None);
+    Ok(win)
+}
+
+/// Place the quick window near the right edge of the main window's monitor.
+/// `anchor_right` keeps the right edge fixed while the window grows/shrinks.
+fn position_quick_window(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    w: f64,
+    h: f64,
+    anchor_right: Option<f64>,
+) {
+    let monitor = app
+        .get_webview_window("main")
+        .and_then(|m| m.current_monitor().ok().flatten())
+        .or_else(|| win.current_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let scale = monitor.scale_factor();
+    let origin = monitor.position();
+    let size = monitor.size();
+    let mon_x = origin.x as f64 / scale;
+    let mon_y = origin.y as f64 / scale;
+    let mon_w = size.width as f64 / scale;
+    let mon_h = size.height as f64 / scale;
+    let (x, y) = match anchor_right {
+        Some(right) => (right - w, win.outer_position().map(|p| p.y as f64 / scale).unwrap_or(mon_y + mon_h * 0.32)),
+        None => (mon_x + mon_w - w - 18.0, mon_y + mon_h * 0.32),
+    };
+    // Clamp inside the monitor so the panel never opens off-screen.
+    let x = x.max(mon_x + 8.0).min(mon_x + mon_w - w - 8.0);
+    let y = y.max(mon_y + 8.0).min(mon_y + mon_h - h - 8.0);
+    let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+}
+
+/// Show/hide the floating quick-entry window (sidebar toggle).
+#[tauri::command]
+fn toggle_quick_panel(app: tauri::AppHandle) -> Result<bool, String> {
+    match app.get_webview_window(QUICK_LABEL) {
+        Some(win) => {
+            let visible = win.is_visible().unwrap_or(false);
+            if visible {
+                win.hide().map_err(|e| e.to_string())?;
+                Ok(false)
+            } else {
+                win.show().map_err(|e| e.to_string())?;
+                win.set_always_on_top(true).map_err(|e| e.to_string())?;
+                let _ = win.set_focus();
+                Ok(true)
+            }
+        }
+        None => {
+            create_quick_window(&app).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+}
+
+/// Bring the main window back (quick panel "open main window" action).
+#[tauri::command]
+fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.show().map_err(|e| e.to_string())?;
+        win.unminimize().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Resize the quick window between the collapsed orb and the expanded panel,
+/// keeping its right edge anchored and clamping it inside the monitor.
+#[tauri::command]
+fn set_quick_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
+    let win = app
+        .get_webview_window(QUICK_LABEL)
+        .ok_or_else(|| "quick window not found".to_string())?;
+    let (w, h) = if expanded {
+        (QUICK_PANEL_W, QUICK_PANEL_H)
+    } else {
+        (QUICK_ORB_SIZE, QUICK_ORB_SIZE)
+    };
+    // Current right edge in logical px (anchor so growth extends leftward).
+    let anchor_right = match (win.outer_position(), win.inner_size(), win.scale_factor()) {
+        (Ok(pos), Ok(size), Ok(scale)) => Some((pos.x as f64 + size.width as f64) / scale),
+        _ => None,
+    };
+    win.set_size(tauri::LogicalSize::new(w, h)).map_err(|e| e.to_string())?;
+    position_quick_window(&app, &win, w, h, anchor_right);
+    win.set_always_on_top(true).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Quit the whole application (quick panel power action).
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 /// Counter for unique document window labels.

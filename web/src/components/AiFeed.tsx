@@ -475,8 +475,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
         onClick={() => openDetail(entry)}
         style={{
           padding: '10px 14px',
-          borderBottom: '1px solid #222',
-          background: '#161616',
+          borderBottom: '1px solid rgba(120,140,180,0.12)',
+          background: 'rgba(13,20,36,0.55)',
           cursor: 'pointer',
         }}
       >
@@ -485,33 +485,33 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
             style={{
               width: 20, height: 20, borderRadius: '50%', flexShrink: 0,
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-              background: `hsl(${avatarHue(source.username)}, 45%, 32%)`,
-              color: '#eee', fontSize: 11, fontWeight: 700,
+              background: `hsl(${avatarHue(source.username)}, 60%, 40%)`,
+              color: '#eaf2ff', fontSize: 11, fontWeight: 700,
             }}
           >
             {source.username.charAt(0).toUpperCase()}
           </span>
           <span
-            style={{ flex: 1, minWidth: 0, fontSize: 12, color: '#888', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            style={{ flex: 1, minWidth: 0, fontSize: 12, color: '#7d8db0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
           >
             {source.username}
           </span>
           {!source.isLocal && (
-            <span style={{ fontSize: 9, color: '#58a6ff', background: '#1f6feb22', border: '1px solid #1f6feb55', borderRadius: 8, padding: '0 6px', flexShrink: 0 }}>
+            <span style={{ fontSize: 9, color: '#58a6ff', background: 'rgba(31,111,235,0.13)', border: '1px solid rgba(31,111,235,0.4)', borderRadius: 8, padding: '0 6px', flexShrink: 0 }}>
               {t('publicBadge')}
             </span>
           )}
-          <span style={{ fontSize: 11, color: '#666', flexShrink: 0 }}>{formatFeedTime(time)}</span>
+          <span style={{ fontSize: 11, color: '#5b6b8c', flexShrink: 0 }}>{formatFeedTime(time)}</span>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <span style={{ fontSize: 16, flexShrink: 0, lineHeight: '20px' }}>{isTask ? '📋' : isRsi ? '🧬' : '📄'}</span>
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#e6edf3', lineHeight: 1.4 }}>{title}</div>
+            <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#dce7ff', lineHeight: 1.4 }}>{title}</div>
             {summary && (
-              <div className="clamp-2" style={{ fontSize: 13, color: '#8b949e', lineHeight: 1.5, marginTop: 2 }}>{summary}</div>
+              <div className="clamp-2" style={{ fontSize: 13, color: '#8fa3c8', lineHeight: 1.5, marginTop: 2 }}>{summary}</div>
             )}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, fontSize: 11, color: '#666' }}>
-              <span style={{ padding: '0 6px', borderRadius: 4, background: '#262626', color: '#999', fontWeight: 600 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, fontSize: 11, color: '#6b7a99' }}>
+              <span style={{ padding: '0 6px', borderRadius: 4, background: 'rgba(79,140,255,0.12)', color: '#8ab4f8', fontWeight: 600 }}>
                 {isTask ? t('feedTask') : isRsi ? t('feedRsi') : t('feedDocument')}
               </span>
               {isTask ? (
@@ -532,7 +532,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
     <div
       style={{
         marginBottom: 12, padding: '10px 12px', flexShrink: 0,
-        background: '#132033', border: '1px solid #243b5c', borderRadius: 8,
+        background: 'rgba(31,111,235,0.10)', border: '1px solid rgba(31,111,235,0.35)', borderRadius: 8,
         maxHeight: detailIsHtml() ? 220 : undefined, overflowY: 'auto',
       }}
     >
@@ -543,7 +543,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           <button
             onClick={() => detail && void loadDocSummary(detail)}
             style={{
-              padding: '1px 8px', borderRadius: 4, border: '1px solid #3b5478',
+              padding: '1px 8px', borderRadius: 4, border: '1px solid rgba(31,111,235,0.4)',
               background: 'transparent', color: '#8ab4f8', cursor: 'pointer', fontSize: 11,
             }}
           >
@@ -563,25 +563,25 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
 
   const detailHeader = detail && (
     <div style={{
-      padding: '10px 14px', borderBottom: '1px solid #333', flexShrink: 0,
-      display: 'flex', alignItems: 'center', gap: 10, background: '#1a1a1a',
+      padding: '10px 14px', borderBottom: '1px solid rgba(120,140,180,0.2)', flexShrink: 0,
+      display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(13,20,36,0.9)',
     }}>
       <button
         onClick={() => setDetail(null)}
         aria-label={t('close')}
-        style={{ background: 'none', border: 'none', color: '#ccc', fontSize: 20, cursor: 'pointer', padding: '0 4px', flexShrink: 0 }}
+        style={{ background: 'none', border: 'none', color: '#9fb9e8', fontSize: 20, cursor: 'pointer', padding: '0 4px', flexShrink: 0 }}
       >
         ✕
       </button>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#e6edf3' }}>
+        <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#dce7ff' }}>
           {detail.item.type === 'task'
             ? detail.item.job_name || detail.item.prompt || t('feedTask')
             : detail.item.type === 'rsi'
               ? t('feedRsi')
               : detail.item.filename}
         </div>
-        <div style={{ fontSize: 11, color: '#777', display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ fontSize: 11, color: '#7d8db0', display: 'flex', gap: 6, alignItems: 'center' }}>
           <span>{detail.source.username}</span>
           <span>·</span>
           <span>{formatFeedTime(itemRawTime(detail.item))}</span>
@@ -595,8 +595,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           <button
             onClick={openStandalone}
             style={{
-              padding: '4px 10px', borderRadius: 6, border: '1px solid #555',
-              background: 'transparent', color: '#aaa', cursor: 'pointer',
+              padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(120,140,180,0.3)',
+              background: 'rgba(13,20,36,0.6)', color: '#9fb9e8', cursor: 'pointer',
               fontSize: 12, whiteSpace: 'nowrap',
             }}
           >
@@ -605,8 +605,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           <button
             onClick={() => void shareDoc()}
             style={{
-              padding: '4px 10px', borderRadius: 6, border: '1px solid #555',
-              background: 'transparent', color: linkCopied ? '#7bd88f' : '#aaa',
+              padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(120,140,180,0.3)',
+              background: 'rgba(13,20,36,0.6)', color: linkCopied ? '#3fb950' : '#9fb9e8',
               cursor: 'pointer', fontSize: 12, whiteSpace: 'nowrap',
             }}
           >
@@ -618,19 +618,19 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
   );
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#111', minWidth: 0 }}>
+    <div className="feed-root" style={{ display: 'flex', flexDirection: 'column', height: '100%', flex: 1, width: '100%', background: 'rgba(6,10,19,0.66)', minWidth: 0 }}>
       {/* Header */}
       <div style={{
         padding: '10px 14px', flexShrink: 0,
         display: 'flex', alignItems: 'center', gap: 8,
       }}>
-        <span style={{ fontSize: 17, fontWeight: 700, color: '#eee' }}>📰 {t('tabFeed')}</span>
+        <span style={{ fontSize: 17, fontWeight: 700, color: '#dce7ff', letterSpacing: '0.3px' }}>📰 {t('tabFeed')}</span>
         <div style={{ flex: 1 }} />
         <button
           onClick={reload}
           style={{
-            padding: '4px 12px', borderRadius: 6, border: '1px solid #555',
-            background: 'transparent', color: '#aaa', cursor: 'pointer', fontSize: 12,
+            padding: '4px 12px', borderRadius: 8, border: '1px solid rgba(120,140,180,0.3)',
+            background: 'rgba(13,20,36,0.6)', color: '#9fb9e8', cursor: 'pointer', fontSize: 12,
           }}
         >
           {busy ? t('feedLoadingMore') : t('refresh')}
@@ -639,8 +639,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           <button
             onClick={onLogin}
             style={{
-              padding: '4px 12px', borderRadius: 6, border: 'none',
-              background: '#1a73e8', color: '#fff', cursor: 'pointer', fontSize: 12,
+              padding: '4px 12px', borderRadius: 8, border: 'none',
+              background: 'linear-gradient(135deg, #2f6fe4, #4f8cff 60%, #22b8d8)', color: '#fff', cursor: 'pointer', fontSize: 12, fontWeight: 600,
             }}
           >
             {t('login')}
@@ -650,7 +650,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
 
       {/* Category tabs: articles by default, everything update-time ordered */}
       <div style={{
-        padding: '0 14px 8px', borderBottom: '1px solid #222', flexShrink: 0,
+        padding: '0 14px 8px', borderBottom: '1px solid rgba(120,140,180,0.16)', flexShrink: 0,
         display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto',
       }}>
         {([
@@ -665,10 +665,11 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
             style={{
               padding: '3px 12px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
               whiteSpace: 'nowrap', flexShrink: 0,
-              border: `1px solid ${filter === key ? '#1f6feb' : '#333'}`,
-              background: filter === key ? '#1f6feb22' : 'transparent',
-              color: filter === key ? '#58a6ff' : '#999',
+              border: `1px solid ${filter === key ? '#4f8cff' : 'rgba(120,140,180,0.25)'}`,
+              background: filter === key ? 'rgba(79,140,255,0.14)' : 'rgba(13,20,36,0.5)',
+              color: filter === key ? '#8ab4f8' : '#7d8db0',
               fontWeight: filter === key ? 600 : 400,
+              boxShadow: filter === key ? '0 0 10px rgba(79,140,255,0.25)' : 'none',
             }}
           >
             {label}
@@ -678,14 +679,14 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
 
       {/* Signed-out banner: the feed only carries public accounts' content */}
       {onLogin && (
-        <div style={{ padding: '6px 14px', background: '#1a2433', borderBottom: '1px solid #24303f', fontSize: 12, color: '#8b98a9' }}>
+        <div style={{ padding: '6px 14px', background: 'rgba(31,111,235,0.10)', borderBottom: '1px solid rgba(31,111,235,0.3)', fontSize: 12, color: '#8ab4f8' }}>
           {t('feedGuestHint')}
         </div>
       )}
 
       {/* Source failures */}
       {failedSources.length > 0 && (
-        <div style={{ padding: '6px 14px', background: '#3d1c1c', borderBottom: '1px solid #5a2a2a', fontSize: 12, color: '#f5a5a5' }}>
+        <div style={{ padding: '6px 14px', background: 'rgba(251,94,94,0.10)', borderBottom: '1px solid rgba(251,94,94,0.3)', fontSize: 12, color: '#f5a5a5' }}>
           {t('feedSourceError')} ({failedSources.map((s) => s.username).join(', ')})
         </div>
       )}
@@ -702,21 +703,21 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
         }}
       >
         {initialLoading ? (
-          <div style={{ color: '#666', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
+          <div style={{ color: '#7d8db0', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
         ) : visibleEntries.length === 0 ? (
           <div style={{ padding: '60px 24px', textAlign: 'center' }}>
-            <div style={{ fontSize: 44, marginBottom: 12 }}>📰</div>
-            <div style={{ color: '#777', fontSize: 14 }}>{t('feedEmpty')}</div>
-            <div style={{ color: '#555', fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{t('feedEmptyHint')}</div>
+            <div style={{ fontSize: 44, marginBottom: 12, filter: 'drop-shadow(0 0 14px rgba(79,140,255,0.45))' }}>📰</div>
+            <div style={{ color: '#7d8db0', fontSize: 14 }}>{t('feedEmpty')}</div>
+            <div style={{ color: '#5b6b8c', fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{t('feedEmptyHint')}</div>
           </div>
         ) : (
           <>
             {visibleEntries.map(renderCard)}
             {busy && (
-              <div style={{ color: '#666', padding: 14, textAlign: 'center', fontSize: 12 }}>{t('feedLoadingMore')}</div>
+              <div style={{ color: '#7d8db0', padding: 14, textAlign: 'center', fontSize: 12 }}>{t('feedLoadingMore')}</div>
             )}
             {allDone && !busy && (
-              <div style={{ color: '#555', padding: 16, textAlign: 'center', fontSize: 12 }}>{t('feedNoMore')}</div>
+              <div style={{ color: '#5b6b8c', padding: 16, textAlign: 'center', fontSize: 12 }}>{t('feedNoMore')}</div>
             )}
           </>
         )}
@@ -724,7 +725,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
 
       {/* Detail overlay */}
       {detail && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 1000, background: '#0d1117', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ position: 'fixed', inset: 0, zIndex: 1000, background: '#060a13', display: 'flex', flexDirection: 'column' }}>
           {detailHeader}
           <div
             style={{
@@ -743,13 +744,13 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           >
             {detail.item.type !== 'document' ? (
               taskDetailLoading ? (
-                <div style={{ color: '#666', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
+                <div style={{ color: '#7d8db0', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
               ) : taskDetailError ? (
                 <div style={{ color: '#e57373', padding: 40, textAlign: 'center', fontSize: 13 }}>{taskDetailError}</div>
               ) : (
                 <div style={{ padding: '16px 16px 32px' }}>
                   {taskDetail?.prompt && (
-                    <div className="clamp-3" style={{ fontSize: 12, color: '#777', lineHeight: 1.6, marginBottom: 14, borderLeft: '3px solid #1f6feb', paddingLeft: 10 }}>
+                    <div className="clamp-3" style={{ fontSize: 12, color: '#7d8db0', lineHeight: 1.6, marginBottom: 14, borderLeft: '3px solid #4f8cff', paddingLeft: 10 }}>
                       {taskDetail.prompt}
                     </div>
                   )}
@@ -762,7 +763,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
                 : { padding: '16px 16px 32px' }}>
                 {docSummaryPanel}
                 {docLoading && docContent === '' ? (
-                  <div style={{ color: '#666', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
+                  <div style={{ color: '#7d8db0', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
                 ) : docError ? (
                   <div style={{ color: '#e57373', padding: 40, textAlign: 'center', fontSize: 13 }}>{docError}</div>
                 ) : detailIsHtml() ? (
@@ -785,8 +786,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
                       onClick={() => detail && loadDocPage(detail, docNextOffset)}
                       disabled={docLoading}
                       style={{
-                        padding: '6px 16px', borderRadius: 6, border: '1px solid #555',
-                        background: 'transparent', color: docLoading ? '#555' : '#aaa',
+                        padding: '6px 16px', borderRadius: 6, border: '1px solid rgba(120,140,180,0.3)',
+                        background: 'rgba(13,20,36,0.6)', color: docLoading ? '#5b6b8c' : '#9fb9e8',
                         cursor: docLoading ? 'not-allowed' : 'pointer', fontSize: 12,
                       }}
                     >

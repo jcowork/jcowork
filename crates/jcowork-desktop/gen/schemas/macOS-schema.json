@@ -195,6 +195,30 @@
           "markdownDescription": "Enables the open_in_browser command without any pre-configured scope."
         },
         {
+          "description": "Enables the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-quit-app",
+          "markdownDescription": "Enables the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_quick_expanded command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-quick-expanded",
+          "markdownDescription": "Enables the set_quick_expanded command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the show_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-show-main-window",
+          "markdownDescription": "Enables the show_main_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the toggle_quick_panel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-toggle-quick-panel",
+          "markdownDescription": "Enables the toggle_quick_panel command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_web_access_url command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-web-access-url",
@@ -211,6 +235,30 @@
           "type": "string",
           "const": "deny-open-in-browser",
           "markdownDescription": "Denies the open_in_browser command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-quit-app",
+          "markdownDescription": "Denies the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_quick_expanded command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-quick-expanded",
+          "markdownDescription": "Denies the set_quick_expanded command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the show_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-show-main-window",
+          "markdownDescription": "Denies the show_main_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the toggle_quick_panel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-toggle-quick-panel",
+          "markdownDescription": "Denies the toggle_quick_panel command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

@@ -44,7 +44,8 @@ export interface VoiceCallbacks {
 // Inline worklet: downsample the mic stream to 16 kHz Int16 and post
 // 640-sample (~40 ms) frames. Keeps a fractional read position across
 // process() calls so non-integer ratios (44.1 kHz) don't drift.
-const WORKLET_CODE = `
+// Shared with the dictation channel (utils/dictationClient.ts).
+export const WORKLET_CODE = `
 class PcmCapture extends AudioWorkletProcessor {
   constructor() {
     super();

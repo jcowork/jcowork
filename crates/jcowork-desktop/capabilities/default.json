@@ -1,14 +1,19 @@
 {
   "identifier": "default",
   "description": "Default capabilities for Jcowork desktop",
-  "windows": ["main"],
+  "windows": ["main", "quick"],
   "remote": {
     "urls": ["http://localhost:*"]
   },
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
     "allow-open-in-browser",
     "allow-get-web-access-url",
-    "allow-open-doc-window"
+    "allow-open-doc-window",
+    "allow-toggle-quick-panel",
+    "allow-show-main-window",
+    "allow-set-quick-expanded",
+    "allow-quit-app"
   ]
 }

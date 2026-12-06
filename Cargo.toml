@@ -139,7 +139,7 @@ percent-encoding = "2.3"
 tempfile = "3"
 
 # Desktop app
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = ["custom-protocol", "macos-private-api"] }
 tauri-build = { version = "2", features = [] }
 
 # Open URLs/files in default browser

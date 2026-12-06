@@ -54,6 +54,18 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
   const [contactsSearch, setContactsSearch] = useState('');
   // Whether the web access URL was just copied (shows "copied" feedback)
   const [webCopied, setWebCopied] = useState(false);
+  // Floating quick-entry window (Tauri only): the orb is created visible at
+  // startup, so the toggle starts in the "on" state.
+  const isTauri = !!(window as any).__TAURI__;
+  const [quickOn, setQuickOn] = useState(true);
+  const toggleQuick = async () => {
+    try {
+      const visible = await (window as any).__TAURI__.core.invoke('toggle_quick_panel');
+      setQuickOn(!!visible);
+    } catch (err) {
+      console.error('toggle_quick_panel failed:', err);
+    }
+  };
 
   // Collapse preference: shrink the sidebar to an icon-only rail. The rail
   // is the default (PC mirrors the phone layout); only an explicit expand
@@ -173,8 +185,8 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
         className={`sidebar${mobileOpen ? ' sidebar-open' : ''}`}
         style={{
           width: collapsed ? 62 : 240,
-          background: '#1a1a1a',
-          borderRight: '1px solid #333',
+          background: 'linear-gradient(180deg, rgba(14,20,32,0.97), rgba(10,14,23,0.97))',
+          borderRight: '1px solid rgba(120,140,180,0.16)',
           display: 'flex',
           flexDirection: 'column',
           padding: collapsed ? '16px 10px' : 16,
@@ -191,9 +203,24 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
           justifyContent: collapsed ? 'center' : 'flex-start',
           marginBottom: collapsed ? 16 : 24,
         }}>
-          <img src="/logo.png" alt="Jcowork" style={{ width: 26, height: 26 }} />
+          <img src="/logo.png" alt="Jcowork" style={{ width: 26, height: 26, filter: 'drop-shadow(0 0 8px rgba(79,140,255,0.5))' }} />
           {!collapsed && (
-            <span style={{ fontWeight: 700, fontSize: 18, flex: 1 }}>Jcowork</span>
+            <span style={{
+              fontWeight: 700, fontSize: 18, flex: 1, letterSpacing: '0.3px',
+              background: 'linear-gradient(90deg, #dce7ff, #9cc0ff)',
+              WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+            }}>Jcowork</span>
+          )}
+          {isTauri && (
+            <button
+              onClick={toggleQuick}
+              title={t('quickPanelToggleHint')}
+              aria-label={t('quickPanelToggle')}
+              className={`tech-icon-btn${quickOn ? ' tech-on' : ''}`}
+              style={{ flexShrink: 0, width: 26, height: 24, fontSize: 12, lineHeight: 1, padding: 0 }}
+            >
+              ◉
+            </button>
           )}
           <button
             onClick={toggleCollapsed}
@@ -203,9 +230,9 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
               flexShrink: 0,
               padding: '3px 7px',
               borderRadius: 6,
-              border: '1px solid #444',
+              border: '1px solid rgba(120,140,180,0.3)',
               background: 'transparent',
-              color: '#888',
+              color: '#7d8db0',
               cursor: 'pointer',
               fontSize: 14,
               lineHeight: 1,
@@ -221,7 +248,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: contactsOpen ? 8 : 0 }}>
             <div
               onClick={() => setContactsOpen((o) => !o)}
-              style={{ color: '#888', fontSize: 12, textTransform: 'uppercase', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4, flex: 1 }}
+              style={{ color: '#7d8db0', fontSize: 12, textTransform: 'uppercase', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4, flex: 1 }}
             >
               <span style={{ fontSize: 10 }}>{contactsOpen ? '▼' : '▶'}</span>
               {t('contacts')}
@@ -254,7 +281,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                   onChange={(e) => setContactsSearch(e.target.value)}
                   style={{
                     width: '100%', padding: '5px 8px', borderRadius: 5,
-                    border: '1px solid #333', background: '#222', color: '#ccc',
+                    border: '1px solid rgba(120,140,180,0.25)', background: 'rgba(10,15,26,0.8)', color: '#c6d2e8',
                     fontSize: 12, marginBottom: 6, outline: 'none',
                     boxSizing: 'border-box',
                   }}
@@ -269,16 +296,18 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                   <div
                     key={a.userId}
                     onClick={() => onSwitchAccount(a.userId)}
+                    className="side-contact"
                     style={{
                       display: 'flex', alignItems: 'center', padding: '6px 8px',
                       borderRadius: 6, cursor: 'pointer', marginBottom: 2,
-                      background: a.userId === activeUserId ? '#2a2a2a' : 'transparent',
+                      background: a.userId === activeUserId ? 'rgba(79,140,255,0.14)' : 'transparent',
+                      boxShadow: a.userId === activeUserId ? 'inset 2px 0 0 #4f8cff' : 'none',
                     }}
                   >
                     <span style={{
                       flex: 1, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
-                      color: a.userId === activeUserId ? '#eee' : '#999',
+                      color: a.userId === activeUserId ? '#dce7ff' : '#8b9bbd',
                       fontWeight: a.userId === activeUserId ? 600 : 400,
                     }}>
                       {a.username}
@@ -326,10 +355,11 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                       <div
                         key={u.userId}
                         onClick={() => onOpenPublicUser?.(u)}
+                        className="side-contact"
                         style={{
                           display: 'flex', alignItems: 'center', padding: '6px 8px',
                           borderRadius: 6, cursor: 'pointer', marginBottom: 2,
-                          background: u.userId === viewingPublicUserId ? '#1a3a5a' : 'transparent',
+                          background: u.userId === viewingPublicUserId ? 'rgba(34,211,238,0.12)' : 'transparent',
                         }}
                       >
                         <span style={{ fontSize: 12, marginRight: 6, flexShrink: 0 }}>🌐</span>
@@ -371,6 +401,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                   onClick={() => handleNav(item.key)}
                   title={isRsi ? `${item.label} · ${rsiEnabled ? t('rsiOn') : t('rsiOff')}` : item.label}
                   aria-label={item.label}
+                  className={`side-item${currentView === item.key ? ' side-active' : ''}`}
                   style={{
                     position: 'relative',
                     width: '100%',
@@ -380,8 +411,8 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                     padding: '8px 0',
                     borderRadius: 6,
                     border: 'none',
-                    background: currentView === item.key ? '#2a2a2a' : 'transparent',
-                    color: '#eee',
+                    background: 'transparent',
+                    color: '#dce7ff',
                     cursor: 'pointer',
                     fontSize: 18,
                     marginBottom: 4,
@@ -402,6 +433,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                   <button
                     onClick={() => handleNav(item.key)}
+                    className={`side-item${currentView === item.key ? ' side-active' : ''}`}
                     style={{
                       flex: 1,
                       display: 'flex',
@@ -410,8 +442,8 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                       padding: '8px 12px',
                       borderRadius: 6,
                       border: 'none',
-                      background: currentView === item.key ? '#2a2a2a' : 'transparent',
-                      color: '#eee',
+                      background: 'transparent',
+                      color: '#dce7ff',
                       textAlign: 'left' as const,
                       cursor: 'pointer',
                       fontSize: 14,
@@ -433,20 +465,14 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                     <button
                       onClick={(e) => { e.stopPropagation(); onNewChat(); }}
                       title={t('newChat')}
+                      className="tech-icon-btn"
                       style={{
                         width: 30,
                         height: 30,
                         flexShrink: 0,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderRadius: 6,
-                        border: '1px solid #444',
-                        background: 'transparent',
-                        color: '#aaa',
-                        cursor: 'pointer',
                         fontSize: 16,
                         marginBottom: 4,
+                        padding: 0,
                       }}
                     >
                       +
@@ -466,7 +492,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                         padding: 2,
                         borderRadius: 10,
                         border: 'none',
-                        background: rsiEnabled ? '#2ea043' : '#3a3a3a',
+                        background: rsiEnabled ? '#3fb950' : '#2a3852',
                         cursor: 'pointer',
                         display: 'flex',
                         alignItems: 'center',
@@ -490,7 +516,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                       visibleHistoryConvs.map((c) => (
                         <div
                           key={c.id}
-                          className={`hist-item${c.id === activeConvId ? ' hist-active' : ''}`}
+                          className={`hist-item side-item${c.id === activeConvId ? ' hist-active side-active' : ''}`}
                           onClick={() => { onSelectConversation(c.id); onClose?.(); }}
                           style={{
                             display: 'flex',
@@ -498,7 +524,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                             padding: '6px 8px 6px 20px',
                             borderRadius: 6,
                             cursor: 'pointer',
-                            background: c.id === activeConvId ? '#2a2a2a' : 'transparent',
+                            background: 'transparent',
                             marginBottom: 2,
                           }}
                         >
@@ -506,7 +532,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                             style={{
                               flex: 1,
                               fontSize: 13,
-                              color: '#ccc',
+                              color: '#c6d2e8',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
@@ -543,9 +569,9 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                           style={{
                             padding: '2px 10px',
                             borderRadius: 10,
-                            border: '1px solid #3a3a3a',
+                            border: '1px solid rgba(120,140,180,0.3)',
                             background: 'transparent',
-                            color: '#8ab4f8',
+                            color: '#9cc0ff',
                             cursor: 'pointer',
                             fontSize: 12,
                           }}
@@ -574,9 +600,9 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
               flex: 1,
               padding: '8px 12px',
               borderRadius: 6,
-              border: '1px solid #555',
-              background: 'transparent',
-              color: '#eee',
+              border: '1px solid rgba(120,140,180,0.3)',
+              background: 'rgba(19,27,44,0.6)',
+              color: '#dce7ff',
               cursor: 'pointer',
               fontSize: 14,
             }}
@@ -589,9 +615,9 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
               flex: 1,
               padding: '8px 12px',
               borderRadius: 6,
-              border: '1px solid #555',
-              background: 'transparent',
-              color: '#eee',
+              border: '1px solid rgba(120,140,180,0.3)',
+              background: 'rgba(19,27,44,0.6)',
+              color: '#dce7ff',
               cursor: 'pointer',
               fontSize: 14,
             }}
@@ -619,15 +645,15 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: '#1f1f1f',
-              border: '1px solid #333',
-              borderRadius: 10,
+              background: 'linear-gradient(160deg, rgba(79,140,255,0.06), transparent 60%), #131b2c',
+              border: '1px solid rgba(79,140,255,0.3)',
+              borderRadius: 12,
               padding: 20,
               width: 320,
-              boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
+              boxShadow: '0 8px 32px rgba(0,0,0,0.6), 0 0 24px rgba(79,140,255,0.12)',
             }}
           >
-            <div style={{ color: '#eee', fontSize: 14, lineHeight: 1.6, marginBottom: 16 }}>
+            <div style={{ color: '#dce7ff', fontSize: 14, lineHeight: 1.6, marginBottom: 16 }}>
               {t('confirmDeleteChat')}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -636,9 +662,9 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                 style={{
                   padding: '6px 16px',
                   borderRadius: 6,
-                  border: '1px solid #555',
+                  border: '1px solid rgba(120,140,180,0.35)',
                   background: 'transparent',
-                  color: '#ccc',
+                  color: '#c6d2e8',
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -654,7 +680,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                   padding: '6px 16px',
                   borderRadius: 6,
                   border: 'none',
-                  background: '#e53935',
+                  background: 'linear-gradient(135deg, #d84343, #fb5e5e)',
                   color: '#fff',
                   cursor: 'pointer',
                   fontSize: 13,

@@ -13,6 +13,7 @@ import AiFeed from './components/AiFeed';
 import ContactsTab from './components/ContactsTab';
 import MineTab from './components/MineTab';
 import { DocViewer } from './components/DocViewer';
+import QuickPanel from './components/QuickPanel';
 import { parseDocHash } from './utils/docUrl';
 import EmailCodeFields from './components/EmailCode';
 import PhoneCodeFields from './components/PhoneCode';
@@ -89,12 +90,14 @@ window.fetch = async function(input: RequestInfo | URL, init?: RequestInit) {
 // phone-binding card are two separate early returns that must look the same.
 const authInputStyle: React.CSSProperties = {
   width: '100%', padding: 10, marginBottom: 12, borderRadius: 8,
-  border: '1px solid #555', background: '#1a1a1a', color: '#eee', fontSize: 16,
+  border: '1px solid rgba(120,140,180,0.3)', background: 'rgba(10,15,26,0.85)', color: '#dce7ff', fontSize: 16,
+  outline: 'none',
 };
 
 const authBtnStyle: React.CSSProperties = {
   width: '100%', padding: 10, borderRadius: 8, border: 'none',
-  background: '#1a73e8', color: '#fff', fontSize: 16, cursor: 'pointer',
+  background: 'linear-gradient(135deg, #2f6fe4, #4f8cff 60%, #22b8d8)', color: '#fff', fontSize: 16, cursor: 'pointer',
+  boxShadow: '0 2px 14px rgba(79,140,255,0.35)', fontWeight: 600,
 };
 
 function AuthBanner({ msg, type }: { msg: string; type: 'error' | 'success' }) {
@@ -135,9 +138,11 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
   const standaloneDoc = parseDocHash();
+  // Floating quick-entry window (Tauri "quick" window loads #/quick).
+  const quickRoute = window.location.hash.startsWith('#/quick');
   return (
     <I18nProvider>
-      {standaloneDoc ? <DocViewer /> : <AppInner />}
+      {standaloneDoc ? <DocViewer /> : quickRoute ? <QuickPanel /> : <AppInner />}
     </I18nProvider>
   );
 }
@@ -1003,7 +1008,7 @@ function AppInner() {
   // opens the usual login card (cancel returns here).
   if (accounts.length === 0 && !addingAccount) {
     return (
-      <div style={{ position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', background: '#111' }}>
+      <div style={{ position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', background: 'transparent' }}>
         <AiFeed
           accounts={[]}
           activeToken={null}
@@ -1032,13 +1037,13 @@ function AppInner() {
                 countdown={codeCountdown}
                 sending={sendingCode}
               />
-              <p style={{ color: '#888', fontSize: 12, lineHeight: 1.5, margin: '0 0 16px' }}>
+              <p style={{ color: '#7d8db0', fontSize: 12, lineHeight: 1.5, margin: '0 0 16px' }}>
                 {t('smsLoginHint')}
               </p>
               <button
                 type="submit"
                 disabled={authBusy}
-                style={{ ...authBtnStyle, marginBottom: 0, background: authBusy ? '#333' : '#1a73e8', cursor: authBusy ? 'not-allowed' : 'pointer' }}
+                style={{ ...authBtnStyle, marginBottom: 0, ...(authBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: authBusy ? 'not-allowed' : 'pointer' }}
               >
                 {authBusy ? t('loggingIn') : t('login')}
               </button>
@@ -1057,9 +1062,9 @@ function AppInner() {
                     onClick={() => switchEmailMode(mode)}
                     style={{
                       flex: 1, padding: '6px 0', borderRadius: 8, fontSize: 13,
-                      border: `1px solid ${emailMode === mode ? '#1a73e8' : '#444'}`,
-                      background: emailMode === mode ? '#1a73e822' : 'transparent',
-                      color: emailMode === mode ? '#58a6ff' : '#888',
+                      border: `1px solid ${emailMode === mode ? '#4f8cff' : 'rgba(120,140,180,0.3)'}`,
+                      background: emailMode === mode ? 'rgba(79,140,255,0.13)' : 'transparent',
+                      color: emailMode === mode ? '#58a6ff' : '#7d8db0',
                       cursor: 'pointer',
                     }}
                   >
@@ -1091,11 +1096,11 @@ function AppInner() {
                   <button
                     type="submit"
                     disabled={authBusy}
-                    style={{ ...authBtnStyle, marginBottom: 0, background: authBusy ? '#333' : '#1a73e8', cursor: authBusy ? 'not-allowed' : 'pointer' }}
+                    style={{ ...authBtnStyle, marginBottom: 0, ...(authBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: authBusy ? 'not-allowed' : 'pointer' }}
                   >
                     {authBusy ? t('loggingIn') : t('login')}
                   </button>
-                  <p style={{ color: '#888', fontSize: 12, lineHeight: 1.5, margin: '12px 0 0', textAlign: 'center' }}>
+                  <p style={{ color: '#7d8db0', fontSize: 12, lineHeight: 1.5, margin: '12px 0 0', textAlign: 'center' }}>
                     {t('emailLoginHint')}
                   </p>
                 </form>
@@ -1141,7 +1146,7 @@ function AppInner() {
                         type="button"
                         onClick={refreshCaptcha}
                         disabled={captchaBusy}
-                        style={{ height: 42, padding: '0 10px', borderRadius: 6, border: '1px solid #444', background: 'transparent', color: '#888', cursor: captchaBusy ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
+                        style={{ height: 42, padding: '0 10px', borderRadius: 6, border: '1px solid rgba(120,140,180,0.3)', background: 'transparent', color: '#7d8db0', cursor: captchaBusy ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
                       >
                         {t('captchaClickToRefresh')}
                       </button>
@@ -1166,11 +1171,11 @@ function AppInner() {
                   <button
                     type="submit"
                     disabled={authBusy}
-                    style={{ ...authBtnStyle, marginBottom: 0, background: authBusy ? '#333' : '#1a73e8', cursor: authBusy ? 'not-allowed' : 'pointer' }}
+                    style={{ ...authBtnStyle, marginBottom: 0, ...(authBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: authBusy ? 'not-allowed' : 'pointer' }}
                   >
                     {authBusy ? t('registering') : t('register')}
                   </button>
-                  <p style={{ color: '#888', fontSize: 12, lineHeight: 1.5, margin: '12px 0 0', textAlign: 'center' }}>
+                  <p style={{ color: '#7d8db0', fontSize: 12, lineHeight: 1.5, margin: '12px 0 0', textAlign: 'center' }}>
                     {t('emailRegisterHint')}
                   </p>
                 </form>
@@ -1205,7 +1210,7 @@ function AppInner() {
                   <button
                     type="submit"
                     disabled={authBusy}
-                    style={{ ...authBtnStyle, marginBottom: 0, background: authBusy ? '#333' : '#1a73e8', cursor: authBusy ? 'not-allowed' : 'pointer' }}
+                    style={{ ...authBtnStyle, marginBottom: 0, ...(authBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: authBusy ? 'not-allowed' : 'pointer' }}
                   >
                     {authBusy ? t('resetting') : t('resetPassword')}
                   </button>
@@ -1214,7 +1219,7 @@ function AppInner() {
             </div>
           ) : (
             <form onSubmit={handleAdminLogin}>
-              <p style={{ color: '#888', marginBottom: 16, fontSize: 13, lineHeight: 1.5 }}>{t('adminLoginHint')}</p>
+              <p style={{ color: '#7d8db0', marginBottom: 16, fontSize: 13, lineHeight: 1.5 }}>{t('adminLoginHint')}</p>
               <AuthBanner msg={authError} type="error" />
               <input
                 type="text"
@@ -1234,7 +1239,7 @@ function AppInner() {
               <button
                 type="submit"
                 disabled={authBusy}
-                style={{ ...authBtnStyle, marginBottom: 0, background: authBusy ? '#333' : '#1a73e8', cursor: authBusy ? 'not-allowed' : 'pointer' }}
+                style={{ ...authBtnStyle, marginBottom: 0, ...(authBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: authBusy ? 'not-allowed' : 'pointer' }}
               >
                 {authBusy ? t('loggingIn') : t('login')}
               </button>
@@ -1242,7 +1247,7 @@ function AppInner() {
           )}
           {addingAccount && (
             <p style={{ marginTop: 12, textAlign: 'center' }}>
-              <a href="#" onClick={() => { setAddingAccount(false); setAuthError(''); }} style={{ color: '#1a73e8', fontSize: 14 }}>
+              <a href="#" onClick={() => { setAddingAccount(false); setAuthError(''); }} style={{ color: '#58a6ff', fontSize: 14 }}>
                 {t('cancel')}
               </a>
             </p>
@@ -1250,11 +1255,11 @@ function AppInner() {
           <p style={{ marginTop: 16, textAlign: 'center', fontSize: 13 }}>
             {authMode === 'sms' ? (
               <>
-                <a href="#" onClick={() => switchAuthMode('email')} style={{ color: '#888' }}>
+                <a href="#" onClick={() => switchAuthMode('email')} style={{ color: '#7d8db0' }}>
                   {t('emailLoginEntry')}
                 </a>
                 <span style={{ color: '#555', margin: '0 10px' }}>·</span>
-                <a href="#" onClick={() => switchAuthMode('admin')} style={{ color: '#888' }}>
+                <a href="#" onClick={() => switchAuthMode('admin')} style={{ color: '#7d8db0' }}>
                   {t('adminLoginEntry')}
                 </a>
               </>
@@ -1262,11 +1267,11 @@ function AppInner() {
               // With SMS hidden the email card is the hub: it carries the
               // admin entry; otherwise it only links back to the SMS card.
               SMS_LOGIN_VISIBLE ? (
-                <a href="#" onClick={() => switchAuthMode('sms')} style={{ color: '#888', fontSize: 13 }}>
+                <a href="#" onClick={() => switchAuthMode('sms')} style={{ color: '#7d8db0', fontSize: 13 }}>
                   {t('smsLoginEntry')}
                 </a>
               ) : (
-                <a href="#" onClick={() => switchAuthMode('admin')} style={{ color: '#888', fontSize: 13 }}>
+                <a href="#" onClick={() => switchAuthMode('admin')} style={{ color: '#7d8db0', fontSize: 13 }}>
                   {t('adminLoginEntry')}
                 </a>
               )
@@ -1275,7 +1280,7 @@ function AppInner() {
               <a
                 href="#"
                 onClick={() => switchAuthMode(SMS_LOGIN_VISIBLE ? 'sms' : 'email')}
-                style={{ color: '#888', fontSize: 13 }}
+                style={{ color: '#7d8db0', fontSize: 13 }}
               >
                 {SMS_LOGIN_VISIBLE ? t('smsLoginEntry') : t('emailLoginEntry')}
               </a>
@@ -1296,7 +1301,7 @@ function AppInner() {
         <div className="login-card">
           <img src="/logo.png" className="login-logo" alt="Jcowork" />
           <h1 style={{ fontSize: 24, marginBottom: 8 }}>{t('changePasswordTitle')}</h1>
-          <p style={{ color: '#888', fontSize: 13, lineHeight: 1.6, marginBottom: 20 }}>
+          <p style={{ color: '#7d8db0', fontSize: 13, lineHeight: 1.6, marginBottom: 20 }}>
             {t('changePasswordHint')}
           </p>
           <form onSubmit={handleChangePassword}>
@@ -1321,13 +1326,13 @@ function AppInner() {
             <button
               type="submit"
               disabled={changePwdBusy}
-              style={{ ...authBtnStyle, marginBottom: 0, background: changePwdBusy ? '#333' : '#1a73e8', cursor: changePwdBusy ? 'not-allowed' : 'pointer' }}
+              style={{ ...authBtnStyle, marginBottom: 0, ...(changePwdBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: changePwdBusy ? 'not-allowed' : 'pointer' }}
             >
               {changePwdBusy ? t('saving') : t('saveAndContinue')}
             </button>
           </form>
           <p style={{ marginTop: 16, textAlign: 'center' }}>
-            <a href="#" onClick={logout} style={{ color: '#888', fontSize: 13 }}>
+            <a href="#" onClick={logout} style={{ color: '#7d8db0', fontSize: 13 }}>
               {t('logout')}
             </a>
           </p>
@@ -1347,7 +1352,7 @@ function AppInner() {
         <div className="login-card">
           <img src="/logo.png" className="login-logo" alt="Jcowork" />
           <h1 style={{ fontSize: 24, marginBottom: 8 }}>{t('mailSetupTitle')}</h1>
-          <p style={{ color: '#888', fontSize: 13, lineHeight: 1.6, marginBottom: 20 }}>
+          <p style={{ color: '#7d8db0', fontSize: 13, lineHeight: 1.6, marginBottom: 20 }}>
             {t('mailSetupHint')}
           </p>
           <form onSubmit={handleSaveMailConfig}>
@@ -1389,7 +1394,7 @@ function AppInner() {
             <button
               type="submit"
               disabled={mailBusy}
-              style={{ ...authBtnStyle, marginBottom: 0, background: mailBusy ? '#333' : '#1a73e8', cursor: mailBusy ? 'not-allowed' : 'pointer' }}
+              style={{ ...authBtnStyle, marginBottom: 0, ...(mailBusy ? { background: 'rgba(79,140,255,0.35)' } : {}), cursor: mailBusy ? 'not-allowed' : 'pointer' }}
             >
               {mailBusy ? t('saving') : t('saveAndEnable')}
             </button>
@@ -1410,7 +1415,7 @@ function AppInner() {
             {t('disableMailLoginHint')}
           </p>
           <p style={{ marginTop: 16, textAlign: 'center' }}>
-            <a href="#" onClick={logout} style={{ color: '#888', fontSize: 13 }}>
+            <a href="#" onClick={logout} style={{ color: '#7d8db0', fontSize: 13 }}>
               {t('logout')}
             </a>
           </p>
@@ -1464,7 +1469,7 @@ function AppInner() {
     );
 
   return (
-    <div style={{ display: 'flex', height: '100vh', background: '#111', color: '#eee' }}>
+    <div style={{ display: 'flex', height: '100vh', background: 'transparent', color: '#dce7ff' }}>
       <Sidebar
         accounts={accounts.map((a) => ({ userId: a.userId, username: a.username }))}
         activeUserId={activeUserId}

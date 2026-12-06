@@ -67,6 +67,25 @@ const translations = {
     webAccessCopied: '已复制',
     searchContacts: '搜索联系人',
 
+    // Floating quick-entry panel
+    quickPanelToggle: '悬浮助手',
+    quickPanelToggleHint: '显示/隐藏始终置顶的悬浮助手入口',
+    quickExpand: '展开快捷助手',
+    quickCollapse: '收起为悬浮球',
+    quickOpenMain: '打开主窗口',
+    quickQuit: '退出应用',
+    quickQuitConfirm: '确认退出？',
+    quickGreeting: '你好',
+    quickHintEmpty: '随时问我，或试试这些快捷指令：',
+    quickChipTodo: '我今天有哪些待办和周期任务？',
+    quickChipFeed: '帮我总结最新的 AI 头条',
+    quickChipSchedule: '查看我最近的日程安排',
+    quickLoginHint: '尚未登录。请先在主窗口登录，悬浮助手会自动同步登录状态。',
+    quickCardInMain: '交互卡片 · 在主窗口打开',
+    quickOnline: '已连接',
+    quickOffline: '连接中…',
+    quickThinking: '思考中…',
+
     // Login
     phoneNumber: '手机号',
     smsCode: '短信验证码',
@@ -285,6 +304,10 @@ const translations = {
     voiceThinking: '思考中',
     voiceSpeaking: '播报中',
     voiceHangup: '挂断',
+    dictation: '语音输入',
+    dictationStop: '停止语音输入',
+    dictationAutoSend: '秒后自动发送',
+    dictationCancelAuto: '取消自动发送',
     // Generative UI + broadcast
     broadcastToggle: '播报',
     broadcastOnHint: '界面语音播报已开启，点击静音',
@@ -742,6 +765,25 @@ const translations = {
     webAccessCopied: 'Copied',
     searchContacts: 'Search contacts',
 
+    // Floating quick-entry panel
+    quickPanelToggle: 'Floating assistant',
+    quickPanelToggleHint: 'Show/hide the always-on-top floating assistant',
+    quickExpand: 'Expand quick assistant',
+    quickCollapse: 'Collapse to floating orb',
+    quickOpenMain: 'Open main window',
+    quickQuit: 'Quit app',
+    quickQuitConfirm: 'Confirm quit?',
+    quickGreeting: 'Hi',
+    quickHintEmpty: 'Ask me anything, or try a quick prompt:',
+    quickChipTodo: 'What tasks and cron jobs do I have today?',
+    quickChipFeed: 'Summarize the latest AI feed',
+    quickChipSchedule: 'Show my upcoming schedule',
+    quickLoginHint: 'Not signed in. Sign in from the main window — the floating assistant syncs automatically.',
+    quickCardInMain: 'Interactive card · open in main window',
+    quickOnline: 'Connected',
+    quickOffline: 'Connecting…',
+    quickThinking: 'Thinking…',
+
     // Login
     phoneNumber: 'Phone number',
     smsCode: 'SMS code',
@@ -960,6 +1002,10 @@ const translations = {
     voiceThinking: 'Thinking',
     voiceSpeaking: 'Speaking',
     voiceHangup: 'Hang up',
+    dictation: 'Dictate',
+    dictationStop: 'Stop dictation',
+    dictationAutoSend: 's to auto-send',
+    dictationCancelAuto: 'Cancel auto-send',
     // Generative UI + broadcast
     broadcastToggle: 'Broadcast',
     broadcastOnHint: 'UI voice broadcast is on — click to mute',

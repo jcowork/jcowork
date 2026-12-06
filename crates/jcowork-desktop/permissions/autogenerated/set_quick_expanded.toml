@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-quick-expanded"
+description = "Enables the set_quick_expanded command without any pre-configured scope."
+commands.allow = ["set_quick_expanded"]
+
+[[permission]]
+identifier = "deny-set-quick-expanded"
+description = "Denies the set_quick_expanded command without any pre-configured scope."
+commands.deny = ["set_quick_expanded"]

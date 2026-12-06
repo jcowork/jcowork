@@ -7,18 +7,61 @@
 :root {
   font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
   color-scheme: dark;
-  color: #eee;
-  background: #111;
+  color: #dce7ff;
+  background: #0a0e17;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+
+  /* ── Jcowork console palette (shared with the generative-UI cards) ── */
+  --bg: #0a0e17;
+  --surface: #0e1420;
+  --panel: #131b2c;
+  --line: rgba(120, 140, 180, 0.18);
+  --accent: #4f8cff;
+  --accent-deep: #2f6fe4;
+  --cyan: #22d3ee;
+  --violet: #a78bfa;
+  --green: #3fb950;
+  --amber: #f5a623;
+  --red: #fb5e5e;
+  --text: #dce7ff;
+  --muted: #7d8db0;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
+  /* Deep-space aurora + faint engineering grid, fixed behind the shell. */
+  background:
+    repeating-linear-gradient(0deg, rgba(120, 140, 180, 0.03) 0 1px, transparent 1px 44px),
+    repeating-linear-gradient(90deg, rgba(120, 140, 180, 0.03) 0 1px, transparent 1px 44px),
+    radial-gradient(1100px 520px at 85% -10%, rgba(79, 140, 255, 0.13), transparent 60%),
+    radial-gradient(900px 480px at -10% 110%, rgba(167, 139, 250, 0.10), transparent 60%),
+    radial-gradient(760px 420px at 55% 120%, rgba(34, 211, 238, 0.07), transparent 60%),
+    #0a0e17;
+  background-attachment: fixed;
 }
+
+/* Scrollbars in the artifact's own language */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2f4468 transparent;
+}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #2f4468, #243450);
+  border-radius: 6px;
+  border: 2px solid #0a0e17;
+}
+::-webkit-scrollbar-thumb:hover { background: #4f8cff; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+::selection { background: rgba(79, 140, 255, 0.38); color: #fff; }
+
+:focus-visible { outline: 2px solid rgba(34, 211, 238, 0.7); outline-offset: 1px; }
 
 #root {
   width: 100%;
@@ -192,17 +235,35 @@ div:hover > .msg-copy-btn {
   justify-content: center;
   min-height: 100vh;
   padding: 24px;
-  color: #eee;
+  color: #dce7ff;
 }
 .login-card {
   width: 100%;
   max-width: 400px;
+  position: relative;
+  padding: 30px 28px 26px;
+  border-radius: 16px;
+  border: 1px solid rgba(79, 140, 255, 0.28);
+  background:
+    linear-gradient(160deg, rgba(79, 140, 255, 0.08), rgba(34, 211, 238, 0.02) 45%, transparent 70%),
+    rgba(14, 20, 32, 0.92);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55), 0 0 32px rgba(79, 140, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+}
+.login-card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, #4f8cff, #22d3ee 45%, #a78bfa 80%, transparent);
+  opacity: 0.9;
 }
 .login-logo {
   display: block;
   width: 72px;
   height: 72px;
   margin: 0 auto 16px;
+  filter: drop-shadow(0 0 14px rgba(79, 140, 255, 0.55));
 }
 
 /* Mobile top bar — hidden on desktop */
@@ -211,8 +272,8 @@ div:hover > .msg-copy-btn {
   align-items: center;
   justify-content: space-between;
   padding: 8px 12px;
-  border-bottom: 1px solid #333;
-  background: #1a1a1a;
+  border-bottom: 1px solid var(--line);
+  background: rgba(14, 20, 32, 0.92);
   height: 48px;
   flex-shrink: 0;
 }
@@ -266,8 +327,8 @@ div:hover > .msg-copy-btn {
 .mobile-tabbar {
   display: flex;
   align-items: stretch;
-  border-top: 1px solid #333;
-  background: #1a1a1a;
+  border-top: 1px solid var(--line);
+  background: rgba(14, 20, 32, 0.95);
   flex-shrink: 0;
   /* Keep clear of the iOS home indicator. */
   padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -307,10 +368,14 @@ div:hover > .msg-copy-btn {
 
 /* ── Feed card hover/active feedback ── */
 .feed-card {
-  transition: background 0.12s ease;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+.feed-card:hover {
+  background: rgba(79, 140, 255, 0.07);
+  box-shadow: inset 3px 0 0 rgba(79, 140, 255, 0.55);
 }
 .feed-card:active {
-  background: #232323;
+  background: rgba(79, 140, 255, 0.16);
 }
 
 /* ══ Generative UI (declarative protocol renderer) ══════════════════
@@ -515,5 +580,458 @@ div:hover > .msg-copy-btn {
 @media (prefers-reduced-motion: reduce) {
   .gui-card, .gui-shimmer, .gui-ttl-warn, .gui-confirm-scrim { animation: none; }
   .gui-btn, .gui-opt, .gui-slot, .gui-chip { transition: none; }
+  .qp-orb, .qp-orb-ring, .qp-panel, .qp-stream-dot { animation: none !important; }
 }
+
+/* ══ Shared console controls (sidebar / chat composer / quick panel) ══ */
+
+.tech-btn {
+  border: none;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #2f6fe4, #4f8cff 55%, #22b8d8);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 2px 12px rgba(79, 140, 255, 0.35);
+  transition: transform 0.1s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+.tech-btn:hover:not(:disabled) { filter: brightness(1.12); box-shadow: 0 4px 18px rgba(79, 140, 255, 0.5); transform: translateY(-1px); }
+.tech-btn:active:not(:disabled) { transform: scale(0.97); }
+.tech-btn:disabled {
+  background: #22304a;
+  color: #64748f;
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.tech-btn-danger {
+  border: none;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #d84343, #fb5e5e);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 2px 12px rgba(251, 94, 94, 0.3);
+  transition: transform 0.1s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+.tech-btn-danger:hover { filter: brightness(1.1); box-shadow: 0 4px 18px rgba(251, 94, 94, 0.45); }
+.tech-btn-danger:active { transform: scale(0.97); }
+
+.tech-input {
+  background: rgba(10, 15, 26, 0.85);
+  border: 1px solid rgba(120, 140, 180, 0.28);
+  color: #dce7ff;
+  border-radius: 9px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.tech-input::placeholder { color: #5a6a8a; }
+.tech-input:focus {
+  border-color: rgba(79, 140, 255, 0.75);
+  box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.16), 0 0 16px rgba(79, 140, 255, 0.12);
+}
+.tech-input:disabled { opacity: 0.55; }
+
+.tech-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid rgba(120, 140, 180, 0.26);
+  background: rgba(19, 27, 44, 0.72);
+  color: #9cb0d4;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.tech-icon-btn:hover:not(:disabled) {
+  border-color: rgba(34, 211, 238, 0.6);
+  color: #22d3ee;
+  background: rgba(34, 211, 238, 0.08);
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.15);
+}
+.tech-icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.tech-icon-btn.tech-on {
+  border-color: rgba(79, 140, 255, 0.65);
+  color: #9cc0ff;
+  background: rgba(79, 140, 255, 0.14);
+}
+
+/* Sidebar nav rows: hover glow + active gradient with an accent edge bar */
+.side-item { transition: background 0.14s ease, box-shadow 0.14s ease; }
+.side-item:hover { background: rgba(79, 140, 255, 0.09) !important; }
+.side-item.side-active {
+  background: linear-gradient(90deg, rgba(79, 140, 255, 0.20), rgba(34, 211, 238, 0.05)) !important;
+  box-shadow: inset 2px 0 0 #4f8cff, 0 0 14px rgba(79, 140, 255, 0.10);
+}
+.side-contact { transition: background 0.14s ease; }
+.side-contact:hover { background: rgba(79, 140, 255, 0.08) !important; }
+
+/* ══ Floating quick-entry (always-on-top orb + panel) ═════════════ */
+
+/* Inside the Tauri quick window the OS composites the page itself: every
+   surface outside the orb/panel silhouette must stay fully transparent,
+   otherwise the global aurora paints a visible rectangle on the desktop. */
+html.qp-window,
+body.qp-window {
+  background: transparent !important;
+}
+
+/* The OS window ends at the panel edge: outer shadows would be clipped and
+   tint the rounded-corner notches. Keep the depth cues that survive. */
+html.qp-window .qp-panel {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.qp-root {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Browser fallback: the same widget floats inside the page */
+.qp-float {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 9999;
+}
+
+.qp-orb-wrap {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  cursor: grab;
+  touch-action: none;
+}
+.qp-orb-wrap:active { cursor: grabbing; }
+.qp-orb {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 32% 28%, rgba(79, 140, 255, 0.35), transparent 55%),
+    radial-gradient(circle at 70% 80%, rgba(34, 211, 238, 0.18), transparent 50%),
+    #0b1220;
+  border: 1px solid rgba(79, 140, 255, 0.6);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5), 0 0 18px rgba(79, 140, 255, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: qp-breathe 3.2s ease-in-out infinite;
+  transition: transform 0.15s ease, box-shadow 0.2s ease;
+}
+.qp-orb-wrap:hover .qp-orb {
+  transform: scale(1.06);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 28px rgba(79, 140, 255, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+.qp-orb img { width: 32px; height: 32px; pointer-events: none; filter: drop-shadow(0 0 8px rgba(79, 140, 255, 0.6)); }
+@keyframes qp-breathe {
+  0%, 100% { box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5), 0 0 14px rgba(79, 140, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+  50% { box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5), 0 0 26px rgba(79, 140, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+}
+/* Rotating scanner ring while a task is streaming */
+.qp-orb-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  border-top-color: #22d3ee;
+  border-right-color: rgba(34, 211, 238, 0.35);
+  animation: qp-spin 1.1s linear infinite;
+  pointer-events: none;
+}
+@keyframes qp-spin { to { transform: rotate(360deg); } }
+.qp-orb-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #3fb950;
+  border: 2px solid #0a0e17;
+  box-shadow: 0 0 8px rgba(63, 185, 80, 0.8);
+  animation: pulse 1.5s infinite;
+}
+
+.qp-panel {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 1px solid rgba(79, 140, 255, 0.38);
+  background:
+    linear-gradient(165deg, rgba(79, 140, 255, 0.09), rgba(34, 211, 238, 0.02) 40%, transparent 65%),
+    rgba(12, 17, 29, 0.97);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6), 0 0 26px rgba(79, 140, 255, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+  animation: qp-in 0.22s ease both;
+  position: relative;
+}
+.qp-panel::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, #4f8cff, #22d3ee 45%, #a78bfa 80%, transparent);
+  opacity: 0.9;
+  z-index: 1;
+}
+@keyframes qp-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+.qp-float .qp-panel { width: 400px; height: 620px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); }
+
+.qp-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid rgba(120, 140, 180, 0.16);
+  cursor: grab;
+  touch-action: none;
+  flex-shrink: 0;
+}
+.qp-header:active { cursor: grabbing; }
+.qp-header-btns { display: flex; gap: 6px; margin-left: auto; cursor: default; }
+.qp-header-btns button {
+  width: 26px;
+  height: 26px;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+}
+
+.qp-msgs {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.qp-bubble {
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  max-width: 92%;
+  word-break: break-word;
+  animation: qp-in 0.18s ease both;
+}
+.qp-bubble-user {
+  align-self: flex-end;
+  background: linear-gradient(135deg, #2f6fe4, #4f8cff);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+  box-shadow: 0 2px 10px rgba(79, 140, 255, 0.3);
+  white-space: pre-wrap;
+}
+.qp-bubble-assistant {
+  align-self: flex-start;
+  background: rgba(19, 27, 44, 0.85);
+  border: 1px solid rgba(120, 140, 180, 0.2);
+  color: #dce7ff;
+  border-bottom-left-radius: 4px;
+}
+.qp-bubble-assistant .markdown-body { font-size: 13px; }
+.qp-bubble-system {
+  align-self: center;
+  background: rgba(245, 166, 35, 0.1);
+  border: 1px solid rgba(245, 166, 35, 0.35);
+  color: #f5c56a;
+  font-size: 12px;
+}
+
+.qp-chip {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(120, 140, 180, 0.24);
+  background: rgba(19, 27, 44, 0.6);
+  color: #aab8d4;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s, transform 0.1s;
+}
+.qp-chip:hover {
+  border-color: rgba(79, 140, 255, 0.6);
+  color: #dce7ff;
+  background: rgba(79, 140, 255, 0.1);
+  transform: translateY(-1px);
+}
+
+.qp-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 14px;
+  font-size: 11.5px;
+  color: #8ab4f8;
+  background: rgba(26, 35, 50, 0.7);
+  border-top: 1px solid rgba(120, 140, 180, 0.14);
+  flex-shrink: 0;
+}
+.qp-stream-dot {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #8ab4f8;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: qp-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.qp-composer {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  padding: 10px 12px 12px;
+  border-top: 1px solid rgba(120, 140, 180, 0.16);
+  flex-shrink: 0;
+}
+.qp-composer textarea {
+  flex: 1;
+  resize: none;
+  padding: 8px 11px;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.5;
+  max-height: 96px;
+  min-width: 0;
+}
+.qp-composer > button { padding: 8px 14px; font-size: 13px; flex-shrink: 0; }
+
+/* ── WeChat-style in-composer dictation ───────────────────────────────
+   The mic sits inside the input field's right edge; while listening it
+   becomes a live green badge with a waveform, and the auto-send countdown
+   chip floats above the field. Palette stays the app's deep-space tech. */
+.mic-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(120, 140, 180, 0.35);
+  background: rgba(79, 140, 255, 0.1);
+  color: #8ab4f8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.18s, box-shadow 0.18s, color 0.18s;
+}
+.mic-btn:hover:not(:disabled) {
+  background: rgba(79, 140, 255, 0.22);
+  color: #dce7ff;
+  box-shadow: 0 0 10px rgba(79, 140, 255, 0.35);
+}
+.mic-btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+.mic-btn.mic-live {
+  border-color: transparent;
+  background: linear-gradient(135deg, #22c55e, #16a34a);
+  color: #fff;
+  animation: micPulse 1.4s ease-out infinite;
+}
+@keyframes micPulse {
+  0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45); }
+  70% { box-shadow: 0 0 0 9px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+.mic-wave { display: flex; gap: 2px; align-items: center; height: 12px; }
+.mic-wave i {
+  width: 2px;
+  height: 4px;
+  border-radius: 1px;
+  background: #fff;
+  animation: micWave 0.9s ease-in-out infinite;
+}
+.mic-wave i:nth-child(2) { animation-delay: 0.15s; }
+.mic-wave i:nth-child(3) { animation-delay: 0.3s; }
+.mic-wave i:nth-child(4) { animation-delay: 0.45s; }
+@keyframes micWave {
+  0%, 100% { height: 3px; }
+  50% { height: 11px; }
+}
+.dictation-chip {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: rgba(12, 20, 36, 0.95);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), 0 0 12px rgba(34, 197, 94, 0.15);
+  font-size: 11px;
+  color: #9fd8ae;
+  white-space: nowrap;
+  z-index: 99;
+}
+.dictation-chip .dc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.8);
+  animation: micPulse 1.4s ease-out infinite;
+}
+.dictation-chip .dc-track {
+  width: 64px;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(120, 140, 180, 0.25);
+  overflow: hidden;
+}
+.dictation-chip .dc-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #22c55e, #22d3ee);
+  transition: width 0.2s linear;
+}
+.dictation-chip button {
+  border: none;
+  background: transparent;
+  color: #7d8db0;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px;
+  cursor: pointer;
+}
+.dictation-chip button:hover { color: #fb5e5e; }
+
+.qp-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(34, 211, 238, 0.4);
+  background: rgba(34, 211, 238, 0.08);
+  color: #22d3ee;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.qp-card-link:hover { background: rgba(34, 211, 238, 0.16); }
+
 
