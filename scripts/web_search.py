@@ -102,9 +102,9 @@ async def search_sogou(query: str, num_results: int = 20) -> list[dict]:
 
         encoded = urllib.parse.quote(query)
         url = f"https://wap.sogou.com/web/searchList.jsp?keyword={encoded}&pid=sogou-waps-1000000&ie=utf8"
-        await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         try:
-            await page.wait_for_selector("a[href]", timeout=5000)
+            await page.wait_for_selector("a[href]", timeout=8000)
         except Exception:
             pass
 
@@ -185,9 +185,9 @@ async def search_bing(query: str, num_results: int = 20) -> list[dict]:
         page = await context.new_page()
         encoded = urllib.parse.quote(query)
         url = f"https://cn.bing.com/search?q={encoded}&setlang=zh-CN&cc=CN"
-        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        await page.goto(url, wait_until="networkidle", timeout=30000)
         try:
-            await page.wait_for_selector("#b_results li.b_algo", timeout=6000)
+            await page.wait_for_selector("#b_results li.b_algo", timeout=10000)
         except Exception:
             pass
 
@@ -223,8 +223,8 @@ async def fetch_page_content(page, url: str, max_length: int = 3000) -> str:
         if url.startswith('https://wap.sogou.com/web/id='):
             # Navigate and wait for redirect
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=6000)
-                await asyncio.sleep(0.6)  # Wait for redirect
+                await page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                await asyncio.sleep(1.0)  # Wait for redirect
                 current_url = page.url
                 if 'url=' in current_url:
                     # Still on proxy page, extract real URL
@@ -232,7 +232,7 @@ async def fetch_page_content(page, url: str, max_length: int = 3000) -> str:
                     match = current_url.split('url=')
                     if len(match) > 1:
                         real_url = urllib.parse.unquote(match[1].split('&')[0])
-                        await page.goto(real_url, wait_until="domcontentloaded", timeout=6000)
+                        await page.goto(real_url, wait_until="domcontentloaded", timeout=10000)
                 url = page.url
             except Exception as e:
                 return f"(Failed to resolve proxy URL: {str(e)[:80]})"
@@ -240,12 +240,12 @@ async def fetch_page_content(page, url: str, max_length: int = 3000) -> str:
         # Navigate to final URL
         if page.url != url:
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=6000)
+                await page.goto(url, wait_until="domcontentloaded", timeout=10000)
             except Exception as e:
                 return f"(Failed to load page: {str(e)[:80]})"
         
         # Wait a bit for JS content
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.5)
         
         # Extract main content
         content = await page.evaluate("""
@@ -305,21 +305,21 @@ async def fetch_top_contents(results: list[dict], num_fetch: int = 3, total_time
     async def fetch_with_timeout():
         async with async_playwright() as p:
             browser, context = await _make_browser(p)
-
-            # Fetch the top N pages concurrently (one tab each): sequential
-            # navigation made the tool pay every page's latency end-to-end.
-            async def fetch_one(result):
+            page = await context.new_page()
+            await page.set_viewport_size({"width": 1280, "height": 800})
+            
+            # Fetch first N results
+            for i, result in enumerate(results[:num_fetch]):
+                if i >= num_fetch:
+                    break
                 url = result.get('url', '')
                 if not url or url.startswith('javascript'):
                     result['content'] = "(Invalid URL)"
-                    return
-                page = await context.new_page()
-                try:
-                    result['content'] = await fetch_page_content(page, url)
-                finally:
-                    await page.close()
-
-            await asyncio.gather(*(fetch_one(r) for r in results[:num_fetch]))
+                    continue
+                
+                content = await fetch_page_content(page, url)
+                result['content'] = content
+            
             await browser.close()
         return results
     
@@ -337,34 +337,17 @@ async def fetch_top_contents(results: list[dict], num_fetch: int = 3, total_time
 async def search(query: str, num_results: int = 20, fetch_contents: bool = False) -> list[dict]:
     """Search with Sogou primary, Bing fallback if Sogou returns < 3 results.
     Optionally fetch detailed content for top results."""
-    # Race both engines: Sogou is preferred, but Bing starts at the same time
-    # so a Sogou hang/anti-bot block no longer adds its full timeout on top of
-    # the fallback. A Sogou exception must still fall through to Bing.
-    sogou_task = asyncio.create_task(search_sogou(query, num_results))
-    bing_task = asyncio.create_task(search_bing(query, num_results))
-    try:
-        results = await sogou_task
-    except Exception:
-        results = []
+    results = await search_sogou(query, num_results)
     if len(results) < 3:
-        # Sogou failed or returned too few results, use the pre-warmed Bing run
-        try:
-            bing_results = await bing_task
-        except Exception:
-            bing_results = []
+        # Sogou failed or returned too few results, try Bing
+        bing_results = await search_bing(query, num_results)
         if len(bing_results) > len(results):
             results = bing_results
-    else:
-        bing_task.cancel()
-        try:
-            await bing_task
-        except (asyncio.CancelledError, Exception):
-            pass
     
     # Fetch detailed content for top 3 results with timeout (only if requested)
     if fetch_contents and results:
         try:
-            results = await fetch_top_contents(results, num_fetch=3, total_timeout=12)
+            results = await fetch_top_contents(results, num_fetch=3, total_timeout=20)
         except Exception as e:
             # If content fetching fails, return results without content
             for r in results[:3]:

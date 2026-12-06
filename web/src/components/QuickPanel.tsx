@@ -9,7 +9,7 @@
 // floats fixed at the bottom-right corner (drag moves it inside the page).
 // Login state is shared with the main window through same-origin localStorage.
 
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useT } from '../i18n';
@@ -46,8 +46,7 @@ function loadMessages(userId: string): Message[] {
 
 // Assistant body: markdown renders inline; interactive a2ui cards degrade to
 // a "open in main window" link (the full card runtime lives in Chat).
-// memo() keeps finished bubbles from re-rendering while a sibling streams.
-const QuickBody = memo(function QuickBody({ content, streaming, onOpenMain }: { content: string; streaming: boolean; onOpenMain: () => void }) {
+function QuickBody({ content, streaming, onOpenMain }: { content: string; streaming: boolean; onOpenMain: () => void }) {
   const t = useT();
   const segments = useMemo(() => parseSegments(content, streaming), [content, streaming]);
   return (
@@ -68,7 +67,7 @@ const QuickBody = memo(function QuickBody({ content, streaming, onOpenMain }: { 
       })}
     </>
   );
-});
+}
 
 export default function QuickPanel() {
   const t = useT();
@@ -225,10 +224,10 @@ export default function QuickPanel() {
     if (isTauri) invoke('set_quick_expanded', { expanded: next });
   };
 
-  const openMain = useCallback(() => {
+  const openMain = () => {
     if (isTauri) invoke('show_main_window');
     else window.location.hash = '';
-  }, [isTauri]);
+  };
 
   // Same WeChat-style dictation as the main chat composer: live transcript
   // in the textarea, 5s idle auto-send unless the user sends or types.

@@ -977,11 +977,8 @@ pub async fn ws_handler(
                             model: Some(model_str.to_string()),
                         };
                         // Fetch active reminders/cron jobs for context injection
-                        // (independent queries — run them concurrently).
-                        let (active_reminders, active_cron_jobs) = tokio::join!(
-                            cron_scheduler.list_reminders(&user_id),
-                            cron_scheduler.list_cron_jobs(&user_id),
-                        );
+                        let active_reminders = cron_scheduler.list_reminders(&user_id).await;
+                        let active_cron_jobs = cron_scheduler.list_cron_jobs(&user_id).await;
                         let reminder_ctx_msg = agent_loop::build_reminder_context_msg(&active_reminders, &active_cron_jobs);
                         // Merge reminder + mention context into the single
                         // pre_context slot of run_turn.

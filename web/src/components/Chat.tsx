@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useT } from '../i18n';
@@ -156,9 +156,8 @@ function loadMessages(userId: string, conversationId: string): Message[] {
 // Assistant message body: markdown segments render normally; ```a2ui blocks
 // render as native interactive cards (declarative protocol — the model never
 // supplies HTML/JS). Parsing is memoized per content so streaming deltas only
-// re-parse the message being written; memo() additionally skips re-rendering
-// finished messages entirely while a sibling streams.
-const AssistantBody = memo(function AssistantBody({ content, streaming, createdAt, busy, onEvent, onReplay }: {
+// re-parse the message being written.
+function AssistantBody({ content, streaming, createdAt, busy, onEvent, onReplay }: {
   content: string;
   streaming: boolean;
   createdAt: number;
@@ -184,7 +183,7 @@ const AssistantBody = memo(function AssistantBody({ content, streaming, createdA
       })}
     </>
   );
-});
+}
 
 export default function Chat({ userId, token, conversationId, onConversationsSync, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
   const t = useT();
@@ -680,7 +679,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
   // value/context events only update server-side context (no agent turn);
   // action events become a structured user message and run a normal turn,
   // so the persisted bubble matches the gateway's task fingerprint.
-  const handleUiEvent = useCallback((evt: UiEvent) => {
+  const handleUiEvent = (evt: UiEvent) => {
     // During a live call the voice channel owns the turn: its reply is
     // spoken through the call TTS and barge-in semantics stay consistent.
     // The user bubble arrives back as a `ui_turn` event, not optimistically.
@@ -733,15 +732,15 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
       }
     }
     ws.send(JSON.stringify({ type: 'ui_event', event: evt, model }));
-  }, [t, userId, conversationId, onConversationsSync]);
+  };
 
-  const replaySpeech = useCallback((speech: string) => {
+  const replaySpeech = (speech: string) => {
     const ok = broadcasterRef.current?.speak(speech);
     if (!ok) {
       setStatusMsg(t('broadcastUnavailable'));
       window.setTimeout(() => setStatusMsg(''), 4000);
     }
-  }, [t]);
+  };
 
   const toggleBroadcast = () => {
     const next = !broadcastOn;

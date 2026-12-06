@@ -390,12 +390,6 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
     for turn in 0..max_turns {
         turns_used = turn + 1;
 
-        // Keep the prompt inside a char budget: long sessions accumulate
-        // tool outputs and answers, and every extra prompt token is paid
-        // again on each round (prefill latency + cost). Oldest rounds are
-        // dropped first, never the system prompt or the current question.
-        trim_history_to_budget(opts.history, HISTORY_CHAR_BUDGET);
-
         // The last round is reserved for a tools-off summary: the LLM is
         // called without tool schemas so it must answer with text from
         // whatever was gathered, instead of the turn cutting off mid
@@ -481,11 +475,7 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
             }
         };
 
-        // Process stream chunks. Text deltas are coalesced into ~40ms
-        // batches (or 240 chars) before hitting the sink: one WS frame and
-        // one UI render per batch instead of per token, which cuts frame
-        // count and markdown re-parses by an order of magnitude without
-        // perceptible streaming delay.
+        // Process stream chunks
         let mut assistant_content = String::new();
         let mut reasoning_content = String::new();
         let mut current_tool_args: HashMap<String, (String, String, String)> = HashMap::new();
@@ -493,39 +483,27 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
         // last call that actually reported tokens (for the turn result).
         let mut turn_usage: Option<(i32, i32, i32)> = None;
         let mut had_error = false;
-        let mut pending_text = String::new();
-        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(40));
-        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let chunk = tokio::select! {
-                next = tokio::time::timeout(
-                    std::time::Duration::from_secs(opts.stream_timeout_secs),
-                    stream.next(),
-                ) => match next {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(_) => {
-                        opts.output
-                            .on_error("LLM stream timed out. The response was too large or the connection was lost.").await;
-                        had_error = true;
-                        break;
-                    }
-                },
-                _ = flush_tick.tick(), if !pending_text.is_empty() => {
-                    opts.output.on_text_delta(&pending_text).await;
-                    pending_text.clear();
-                    continue;
+            let chunk = match tokio::time::timeout(
+                std::time::Duration::from_secs(opts.stream_timeout_secs),
+                stream.next(),
+            )
+            .await
+            {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    opts.output
+                        .on_error("LLM stream timed out. The response was too large or the connection was lost.").await;
+                    had_error = true;
+                    break;
                 }
             };
             match chunk {
                 Ok(StreamChunk::Delta(delta)) => {
                     assistant_content.push_str(&delta);
-                    pending_text.push_str(&delta);
-                    if pending_text.len() >= 240 {
-                        opts.output.on_text_delta(&pending_text).await;
-                        pending_text.clear();
-                    }
+                    opts.output.on_text_delta(&delta).await;
                 }
                 Ok(StreamChunk::ReasoningDelta(reasoning)) => {
                     reasoning_content.push_str(&reasoning);
@@ -556,13 +534,6 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
                     break;
                 }
             }
-        }
-
-        // Flush any coalesced tail before tool events / done so ordering
-        // stays text-then-tools-then-done.
-        if !pending_text.is_empty() {
-            opts.output.on_text_delta(&pending_text).await;
-            pending_text.clear();
         }
 
         if had_error {
@@ -669,10 +640,6 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
         )).await;
 
         let mut tool_results = Vec::new();
-        // Validate calls first (history order preserved), then dispatch the
-        // valid ones concurrently: independent tools in one round no longer
-        // pay each other's latency end-to-end.
-        let mut dispatchable: Vec<&ToolCall> = Vec::new();
         for tc in &tool_calls {
             // Skip empty-name tool calls (ghost calls from some LLMs)
             if tc.function.name.trim().is_empty() {
@@ -710,40 +677,29 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
                 continue;
             }
 
-            dispatchable.push(tc);
-        }
+            let tool_start = std::time::Instant::now();
+            let dispatch_result = tokio::time::timeout(
+                std::time::Duration::from_secs(opts.tool_timeout_secs),
+                opts.tool_registry.dispatch_isolated(
+                    &tc.function.name,
+                    &tc.function.arguments,
+                    opts.tool_ctx,
+                ),
+            )
+            .await;
 
-        let registry = opts.tool_registry.clone();
-        let tool_ctx = opts.tool_ctx;
-        let tool_timeout_secs = opts.tool_timeout_secs;
-        let executed = futures::future::join_all(dispatchable.iter().map(|tc| {
-            let registry = registry.clone();
-            let name = tc.function.name.clone();
-            let arguments = tc.function.arguments.clone();
-            async move {
-                let tool_start = std::time::Instant::now();
-                let dispatch_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(tool_timeout_secs),
-                    registry.dispatch_isolated(&name, &arguments, tool_ctx),
-                )
-                .await;
-                let result = match dispatch_result {
-                    Ok(r) => r,
-                    Err(_) => {
-                        tracing::warn!(
-                            tool = %name,
-                            "Tool call timed out after {}s",
-                            tool_timeout_secs
-                        );
-                        Err(anyhow::anyhow!("Tool call timed out"))
-                    }
-                };
-                (result, tool_start.elapsed().as_millis() as u64)
-            }
-        }))
-        .await;
+            let result = match dispatch_result {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!(
+                        tool = %tc.function.name,
+                        "Tool call timed out after {}s",
+                        opts.tool_timeout_secs
+                    );
+                    Err(anyhow::anyhow!("Tool call timed out"))
+                }
+            };
 
-        for (tc, (result, tool_duration_ms)) in dispatchable.iter().zip(executed) {
             // Several tools report failures as an `Ok` payload ("web_search:
             // timed out after 60s"), so the text is classified instead of
             // trusting the `Result` variant — otherwise usage analysis only
@@ -756,6 +712,7 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
                 Ok(r) => r,
                 Err(e) => format!("Error: {}", e),
             };
+            let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
 
             opts.output
                 .on_tool_call_end(&tc.function.name, &result_str).await;
@@ -775,11 +732,10 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
                 tokio::spawn(async move { lw.write(&tool_log).await });
             }
 
-            // Add tool result to history, capped: full pages and search dumps
-            // would otherwise be re-sent as prompt on every later round.
+            // Add tool result to history
             opts.history.push(ChatMessage {
                 role: "tool".to_string(),
-                content: cap_history_text(&result_str, TOOL_HISTORY_CAP),
+                content: result_str.clone(),
                 tool_calls: None,
                 tool_call_id: Some(tc.id.clone()),
                 reasoning_content: None,
@@ -805,59 +761,6 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
 }
 
 // ─── Shared helper functions ──────────────────────────────────────────
-
-/// Char cap for a single tool result stored in conversation history. The
-/// full result still reaches the UI and the tool log; only the re-sent
-/// prompt copy is capped.
-const TOOL_HISTORY_CAP: usize = 6000;
-/// Byte budget for the whole prompt history (≈48k CJK chars / ≈33k tokens).
-/// Bounds worst-case prefill latency on long sessions; `len()` is bytes, so
-/// CJK-heavy conversations reach it sooner than ASCII ones.
-const HISTORY_CHAR_BUDGET: usize = 144_000;
-
-/// Truncate a tool result for history storage on a char boundary, keeping a
-/// footer that tells the model how much was elided.
-fn cap_history_text(text: &str, max_chars: usize) -> String {
-    if text.len() <= max_chars {
-        return text.to_string();
-    }
-    let mut end = max_chars;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n\n[... output truncated for context budget, {} chars total ...]",
-        &text[..end],
-        text.len()
-    )
-}
-
-/// Drop oldest rounds until the history fits the char budget. The system
-/// prompt (index 0) and the newest message are never dropped, and assistant
-/// tool-call messages are removed together with their tool results so no
-/// orphan tool message ever reaches a provider.
-fn trim_history_to_budget(history: &mut Vec<ChatMessage>, budget_chars: usize) {
-    let mut total: usize = history.iter().map(|m| m.content.len()).sum::<usize>();
-    if total <= budget_chars || history.len() <= 2 {
-        return;
-    }
-    // Always drain at index 1: after each drain the next-oldest round
-    // shifts into that slot, so the cursor never advances.
-    let i = 1;
-    while total > budget_chars && i + 1 < history.len() {
-        let mut j = i + 1;
-        if history[i].role == "assistant" && history[i].tool_calls.is_some() {
-            while j < history.len() && history[j].role == "tool" {
-                j += 1;
-            }
-        }
-        if j >= history.len() {
-            break;
-        }
-        total -= history[i..j].iter().map(|m| m.content.len()).sum::<usize>();
-        history.drain(i..j);
-    }
-}
 
 /// Filter tool schemas by enabled skills.
 ///
@@ -1590,7 +1493,6 @@ mod tests {
         done: bool,
         done_usage: Option<(i32, i32, i32)>,
         errors: Vec<String>,
-        delta_calls: usize,
     }
 
     impl AgentOutputSink for CollectSink {
@@ -1599,7 +1501,6 @@ mod tests {
             text: &'a str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
             self.text.push_str(text);
-            self.delta_calls += 1;
             Box::pin(async {})
         }
 
@@ -1683,7 +1584,6 @@ mod tests {
             done: false,
             done_usage: None,
             errors: Vec::new(),
-            delta_calls: 0,
         };
 
         let result = run_turn(AgentTurnOptions {
@@ -1731,7 +1631,6 @@ mod tests {
             done: false,
             done_usage: None,
             errors: Vec::new(),
-            delta_calls: 0,
         };
 
         let result = run_turn(AgentTurnOptions {
@@ -1848,7 +1747,6 @@ mod tests {
             done: false,
             done_usage: None,
             errors: Vec::new(),
-            delta_calls: 0,
         };
 
         let result = run_turn(AgentTurnOptions {
@@ -1876,158 +1774,5 @@ mod tests {
             "zero-usage Done must not overwrite reported usage"
         );
         assert_eq!(sink.done_usage, Some((40, 2, 42)));
-    }
-
-    // ── latency optimizations: coalescing, history cap, budget trim ──
-
-    /// Mock provider emitting many small text deltas back-to-back.
-    struct BurstProvider;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for BurstProvider {
-        fn name(&self) -> &str {
-            "burst-mock"
-        }
-
-        async fn chat(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[ToolDefinition],
-        ) -> Result<jcowork_llm::provider::ChatResponse> {
-            unreachable!("run_turn only uses chat_stream")
-        }
-
-        async fn chat_stream(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[ToolDefinition],
-        ) -> Result<jcowork_llm::provider::ChatStream> {
-            let mut chunks: Vec<Result<StreamChunk>> = (0..40)
-                .map(|_| Ok(StreamChunk::Delta("x".repeat(30))))
-                .collect();
-            chunks.push(Ok(StreamChunk::Done(Usage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            })));
-            Ok(Box::pin(futures::stream::iter(chunks)))
-        }
-
-        fn context_length(&self) -> usize {
-            8192
-        }
-
-        fn with_model(&self, _model: &str) -> Arc<dyn LlmProvider> {
-            unreachable!("not used by run_turn")
-        }
-    }
-
-    #[tokio::test]
-    async fn run_turn_coalesces_text_deltas_without_losing_text() {
-        let mut history = test_history();
-        history.push(ChatMessage {
-            role: "user".to_string(),
-            content: "go".to_string(),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            images: None,
-        });
-        let mut sink = CollectSink {
-            text: String::new(),
-            done: false,
-            done_usage: None,
-            errors: Vec::new(),
-            delta_calls: 0,
-        };
-        let registry = Arc::new(ToolRegistry::new());
-        let ctx = test_tool_ctx();
-        let result = run_turn(AgentTurnOptions {
-            history: &mut history,
-            tools: &[],
-            provider: Arc::new(BurstProvider),
-            tool_registry: registry,
-            tool_ctx: &ctx,
-            pre_context: None,
-            max_turns: 2,
-            llm_timeout_secs: 5,
-            stream_timeout_secs: 5,
-            tool_timeout_secs: 5,
-            output: &mut sink,
-            user_id: "u1",
-            model: "mock:test",
-            log_writer: None,
-        })
-        .await;
-
-        assert!(result.completed);
-        assert_eq!(sink.text, "x".repeat(1200), "no text may be lost");
-        assert!(
-            sink.delta_calls < 40,
-            "40 instant deltas must arrive coalesced, got {} sink calls",
-            sink.delta_calls
-        );
-    }
-
-    #[test]
-    fn cap_history_text_truncates_on_char_boundary_with_footer() {
-        let short = "你好";
-        assert_eq!(cap_history_text(short, 100), short);
-        let long = "数".repeat(5000);
-        let capped = cap_history_text(&long, 6000);
-        assert!(capped.starts_with(&"数".repeat(1900)));
-        assert!(capped.contains("15000 chars total"));
-        assert!(capped.len() < long.len());
-    }
-
-    #[test]
-    fn trim_history_keeps_system_newest_and_tool_pairing() {
-        let big = "y".repeat(20_000);
-        let mut history = test_history();
-        for round in 0..4 {
-            history.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: String::new(),
-                tool_calls: Some(vec![ToolCall {
-                    id: format!("c{round}"),
-                    r#type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "noop".to_string(),
-                        arguments: "{}".to_string(),
-                    },
-                }]),
-                tool_call_id: None,
-                reasoning_content: None,
-                images: None,
-            });
-            history.push(ChatMessage {
-                role: "tool".to_string(),
-                content: big.clone(),
-                tool_calls: None,
-                tool_call_id: Some(format!("c{round}")),
-                reasoning_content: None,
-                images: None,
-            });
-        }
-        history.push(ChatMessage {
-            role: "user".to_string(),
-            content: "current question".to_string(),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            images: None,
-        });
-        trim_history_to_budget(&mut history, 48_000);
-        assert_eq!(history.first().unwrap().role, "system");
-        assert_eq!(history.last().unwrap().content, "current question");
-        let total: usize = history.iter().map(|m| m.content.len()).sum();
-        assert!(total <= 48_000, "budget exceeded: {total}");
-        // No orphan tool message: every tool result still has its assistant
-        // tool-call message immediately before it.
-        for (i, m) in history.iter().enumerate() {
-            if m.role == "tool" {
-                assert!(i > 0 && history[i - 1].tool_calls.is_some());
-            }
-        }
     }
 }
