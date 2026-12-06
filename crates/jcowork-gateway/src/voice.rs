@@ -1188,6 +1188,107 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
     drop(tts);
 }
 
+/// Dictation-only voice channel (`/api/voice/dictation`).
+///
+/// Streams browser mic PCM to the ASR session and returns `partial` /
+/// `final` transcripts only — no agent turn, no TTS, no semantic gate:
+/// the composer shows the text and owns the send decision (manual send
+/// or its idle auto-send timer). On client `stop` the gateway feeds ~0.8s
+/// of silence so server VAD endpoints the utterance even though the mic
+/// already stopped, then drains trailing finals for a short grace window.
+pub async fn dictation_ws_handler(ws: WebSocket, user_id: String, state: AppState) {
+    let (mut ws_sender, mut ws_receiver) = ws.split();
+    let voice_cfg = state.voice.read().expect("voice config lock poisoned").clone();
+    if !voice_cfg.is_configured() {
+        send_ev(&mut ws_sender, serde_json::json!({
+            "type": "error",
+            "message": "语音服务未配置：请配置云端 DASHSCOPE_API_KEY + JCWORK_VOICE_WORKSPACE_ID，或启动本地语音服务（scripts/setup-voice-lite.sh）",
+        }))
+        .await;
+        return;
+    }
+
+    // Wait for the client start frame (mic permission granted client-side).
+    loop {
+        match ws_receiver.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let v: serde_json::Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match v["type"].as_str().unwrap_or("") {
+                    "start" => break,
+                    "stop" => return,
+                    _ => continue,
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            Some(Err(_)) => return,
+            _ => continue,
+        }
+    }
+
+    let (asr, mut asr_rx, fell_back) = match AsrSession::connect_with_fallback(&voice_cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            send_ev(&mut ws_sender, serde_json::json!({
+                "type": "error", "message": format!("语音识别连接失败: {}", e),
+            }))
+            .await;
+            return;
+        }
+    };
+    tracing::debug!(user = %user_id, backend = asr.backend(), fell_back, "dictation session ready");
+    send_ev(&mut ws_sender, serde_json::json!({
+        "type": "ready", "backend": asr.backend(), "fell_back": fell_back,
+    }))
+    .await;
+
+    let mut stopping = false;
+    let mut grace = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            incoming = ws_receiver.next() => match incoming {
+                Some(Ok(Message::Binary(buf))) => { if !stopping { asr.append_audio(&buf); } }
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if v["type"].as_str() == Some("stop") && !stopping {
+                            stopping = true;
+                            // 0.8s of silence (16 kHz s16le) in 40 ms frames.
+                            let silence = vec![0u8; 16000 * 2 * 4 / 5];
+                            for chunk in silence.chunks(640 * 2) { asr.append_audio(chunk); }
+                            grace = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(_)) => break,
+                _ => {}
+            },
+            ev = asr_rx.recv() => match ev {
+                Some(AsrEvent::TranscriptDelta { text, stash }) => {
+                    if !stopping {
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "partial", "text": format!("{}{}", text, stash),
+                        }))
+                        .await;
+                    }
+                }
+                Some(AsrEvent::TranscriptCompleted { transcript, .. }) => {
+                    let t = transcript.trim().to_string();
+                    if !t.is_empty() {
+                        send_ev(&mut ws_sender, serde_json::json!({ "type": "final", "text": t }))
+                            .await;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            },
+            _ = tokio::time::sleep_until(grace), if stopping => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

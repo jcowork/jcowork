@@ -13,6 +13,8 @@ import {
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
 import VoiceCall from './VoiceCall';
+import { MicButton, DictationChip } from './MicButton';
+import { useDictation } from '../utils/useDictation';
 import type { VoiceClient } from '../utils/voiceClient';
 import GenUiCard, { GenUiSkeleton, GenUiDegraded } from './GenUi';
 import { parseSegments, collectSpeeches } from '../utils/genUi';
@@ -813,8 +815,26 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
     resyncHistory();
   };
 
+  // WeChat-style dictation: mic inside the input field, live transcript
+  // on screen, 5s idle auto-send unless the user sends or types first.
+  const inputLiveRef = useRef(input);
+  inputLiveRef.current = input;
+  const sendMessageRef = useRef<() => void>(() => {});
+  const dictation = useDictation({
+    token,
+    enabled: connected && !streaming && !voiceOpen,
+    readInput: () => inputLiveRef.current,
+    writeInput: (v) => setInput(v),
+    autoSend: () => sendMessageRef.current(),
+    onError: (m) => {
+      setStatusMsg(m);
+      setTimeout(() => setStatusMsg(''), 5000);
+    },
+  });
+
   const sendMessage = async () => {
     if ((!input.trim() && selectedImages.length === 0) || !connected || streaming) return;
+    dictation.endSession();
 
     const images = selectedImages.length > 0 ? selectedImages : undefined;
     const msg: Message = {
@@ -855,6 +875,8 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
     setSelectedImages([]);
     // Keep selected docs visible until the user manually removes them
   };
+
+  sendMessageRef.current = sendMessage;
 
   // Read chosen image files as data URLs and add them as attachments
   const handleImageFiles = (files: FileList | null) => {
@@ -1056,12 +1078,12 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-      <div style={{ padding: '8px 16px', borderBottom: '1px solid #333', display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between' }}>
+      <div style={{ padding: '8px 16px', borderBottom: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.6)', display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontWeight: 600, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {nickname || accountName || 'Jcowork Agent'}
           </span>
-          <span style={{ width: 8, height: 8, borderRadius: '50%', background: connected ? '#4caf50' : '#f44336' }} />
+          <span style={{ width: 8, height: 8, borderRadius: '50%', background: connected ? '#3fb950' : '#fb5e5e', boxShadow: connected ? '0 0 8px rgba(63,185,80,0.8)' : '0 0 8px rgba(251,94,94,0.7)' }} />
           {alarmActive && (
             <button
               onClick={stopAlarm}
@@ -1088,9 +1110,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             style={{
               padding: '4px 12px',
               borderRadius: 6,
-              border: broadcastOn ? '1px solid rgba(34,211,238,0.5)' : '1px solid #555',
+              border: broadcastOn ? '1px solid rgba(34,211,238,0.5)' : '1px solid rgba(120,140,180,0.3)',
               background: broadcastOn ? 'rgba(34,211,238,0.12)' : 'transparent',
-              color: broadcastOn ? '#22d3ee' : '#888',
+              color: broadcastOn ? '#22d3ee' : '#7d8db0',
               cursor: 'pointer',
               fontSize: 12,
               fontWeight: 600,
@@ -1104,9 +1126,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             style={{
               padding: '4px 12px',
               borderRadius: 6,
-              border: '1px solid #555',
+              border: '1px solid rgba(120,140,180,0.3)',
               background: 'transparent',
-              color: messages.length === 0 ? '#555' : '#e57373',
+              color: messages.length === 0 ? '#4a5872' : '#f08a8a',
               cursor: messages.length === 0 ? 'not-allowed' : 'pointer',
               fontSize: 12,
             }}
@@ -1125,9 +1147,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
               style={{
                 padding: '4px 14px',
                 borderRadius: 12,
-                border: '1px solid #444',
-                background: 'transparent',
-                color: '#8ab4f8',
+                border: '1px solid rgba(120,140,180,0.3)',
+                background: 'rgba(19,27,44,0.5)',
+                color: '#9cc0ff',
                 cursor: 'pointer',
                 fontSize: 12,
               }}
@@ -1148,9 +1170,15 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
               style={{
                 marginBottom: 12,
                 padding: isUser ? '8px 12px' : '12px 16px',
-                borderRadius: 8,
-                background: isUser ? '#1a73e8' : isSystem ? '#333' : '#2a2a2a',
-                color: '#eee',
+                borderRadius: 12,
+                background: isUser
+                  ? 'linear-gradient(135deg, #2f6fe4, #4f8cff)'
+                  : isSystem
+                    ? 'rgba(245,166,35,0.1)'
+                    : 'rgba(19,27,44,0.85)',
+                border: isUser ? 'none' : isSystem ? '1px solid rgba(245,166,35,0.35)' : '1px solid rgba(120,140,180,0.2)',
+                boxShadow: isUser ? '0 2px 12px rgba(79,140,255,0.28)' : '0 2px 10px rgba(0,0,0,0.25)',
+                color: isSystem ? '#f5c56a' : isUser ? '#fff' : '#dce7ff',
                 marginLeft: isUser ? 'auto' : 0,
                 marginRight: isUser ? 0 : 'auto',
                 maxWidth: isUser ? '75%' : msg.content.includes('```a2ui') ? '88%' : '72%',
@@ -1181,9 +1209,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                           marginBottom: 0,
                           padding: '10px 12px',
                           borderRadius: 6,
-                          background: '#1f1f1f',
-                          border: '1px solid #444',
-                          color: '#cfcfcf',
+                          background: 'rgba(10,15,26,0.85)',
+                          border: '1px solid rgba(120,140,180,0.25)',
+                          color: '#c6d2e8',
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
                           overflowX: 'auto',
@@ -1259,7 +1287,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
         </div>
       )}
 
-      <div style={{ padding: 16, borderTop: '1px solid #333' }}>
+      <div style={{ padding: 16, borderTop: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.5)' }}>
         {/* Selected documents chips */}
         {selectedDocs.length > 0 && (
           <div style={{ marginBottom: 8 }}>
@@ -1273,10 +1301,10 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                     gap: 4,
                     padding: '4px 4px 4px 8px',
                     borderRadius: 12,
-                    background: '#1e3a5a',
-                    border: '1px solid #2d5a8a',
+                    background: 'rgba(79,140,255,0.12)',
+                    border: '1px solid rgba(79,140,255,0.4)',
                     fontSize: 12,
-                    color: '#8ab4f8',
+                    color: '#9cc0ff',
                     maxWidth: 200,
                   }}
                   title={doc.name}
@@ -1405,13 +1433,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                 onClick={() => setAttachOpen(!attachOpen)}
                 disabled={!connected || streaming}
                 title={t('attachMenu')}
+                className={`tech-icon-btn${attachOpen || selectedImages.length > 0 || selectedDocs.length > 0 ? ' tech-on' : ''}`}
                 style={{
                   padding: '8px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #555',
-                  background: attachOpen || selectedImages.length > 0 || selectedDocs.length > 0 ? '#1e3a5a' : '#1a1a1a',
-                  color: attachOpen || selectedImages.length > 0 || selectedDocs.length > 0 ? '#8ab4f8' : '#aaa',
-                  cursor: 'pointer',
                   fontSize: 14,
                   lineHeight: 1,
                   flexShrink: 0,
@@ -1426,10 +1450,10 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                     bottom: '100%',
                     left: 0,
                     marginBottom: 4,
-                    background: '#1a1a1a',
-                    border: '1px solid #333',
-                    borderRadius: 8,
-                    boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                    background: '#131b2c',
+                    border: '1px solid rgba(79,140,255,0.28)',
+                    borderRadius: 10,
+                    boxShadow: '0 8px 28px rgba(0,0,0,0.55), 0 0 18px rgba(79,140,255,0.1)',
                     padding: 4,
                     zIndex: 100,
                     minWidth: 140,
@@ -1451,7 +1475,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                         else (action as () => void)();
                       }}
                       style={{ padding: '8px 10px', borderRadius: 4, cursor: 'pointer', fontSize: 13, color: '#ccc', display: 'flex', alignItems: 'center', gap: 8 }}
-                      onMouseEnter={e => { e.currentTarget.style.background = '#2a2a2a'; }}
+                      onMouseEnter={e => { e.currentTarget.style.background = 'rgba(79,140,255,0.12)'; }}
                       onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                     >
                       <span>{icon}</span>
@@ -1470,13 +1494,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
               onClick={openDocPicker}
               disabled={!connected || streaming}
               title="Attach document from workspace"
+              className={`tech-icon-btn${selectedDocs.length > 0 ? ' tech-on' : ''}`}
               style={{
                 padding: '8px 10px',
-                borderRadius: 8,
-                border: '1px solid #555',
-                background: selectedDocs.length > 0 ? '#1e3a5a' : '#1a1a1a',
-                color: selectedDocs.length > 0 ? '#8ab4f8' : '#aaa',
-                cursor: 'pointer',
                 fontSize: 14,
                 lineHeight: 1,
                 flexShrink: 0,
@@ -1496,30 +1516,27 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                   marginBottom: 4,
                   width: 280,
                   maxHeight: 320,
-                  background: '#1a1a1a',
-                  border: '1px solid #333',
-                  borderRadius: 8,
-                  boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                  background: '#131b2c',
+                  border: '1px solid rgba(79,140,255,0.28)',
+                  borderRadius: 10,
+                  boxShadow: '0 8px 28px rgba(0,0,0,0.55), 0 0 18px rgba(79,140,255,0.1)',
                   display: 'flex',
                   flexDirection: 'column',
                   zIndex: 100,
                 }}
               >
-                <div style={{ padding: '8px 10px', borderBottom: '1px solid #333' }}>
+                <div style={{ padding: '8px 10px', borderBottom: '1px solid rgba(120,140,180,0.18)' }}>
                   <input
                     type="text"
                     placeholder="Search files..."
                     value={docPickerSearch}
                     onChange={e => setDocPickerSearch(e.target.value)}
+                    className="tech-input"
                     style={{
                       width: '100%',
                       padding: '5px 8px',
-                      borderRadius: 4,
-                      border: '1px solid #444',
-                      background: '#111',
-                      color: '#eee',
+                      borderRadius: 6,
                       fontSize: 12,
-                      outline: 'none',
                       boxSizing: 'border-box',
                     }}
                     autoFocus
@@ -1545,7 +1562,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                           alignItems: 'center',
                           gap: 6,
                         }}
-                        onMouseEnter={e => { e.currentTarget.style.background = '#2a2a2a'; }}
+                        onMouseEnter={e => { e.currentTarget.style.background = 'rgba(79,140,255,0.12)'; }}
                         onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                       >
                         <span>{f.endsWith('.pdf') ? '📕' : f.endsWith('.html') ? '🌐' : f.endsWith('.py') ? '🐍' : '📄'}</span>
@@ -1566,13 +1583,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
               onClick={() => { setShowUrlInput(!showUrlInput); setUrlInput(''); }}
               disabled={!connected || streaming || urlFetching}
               title={t('referenceUrl')}
+              className="tech-icon-btn"
               style={{
                 padding: '8px 10px',
-                borderRadius: 8,
-                border: '1px solid #555',
-                background: '#1a1a1a',
-                color: '#aaa',
-                cursor: 'pointer',
                 fontSize: 14,
                 lineHeight: 1,
                 flexShrink: 0,
@@ -1591,15 +1604,15 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                   left: 0,
                   marginBottom: 4,
                   width: 300,
-                  background: '#1a1a1a',
-                  border: '1px solid #333',
-                  borderRadius: 8,
-                  boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                  background: '#131b2c',
+                  border: '1px solid rgba(79,140,255,0.28)',
+                  borderRadius: 10,
+                  boxShadow: '0 8px 28px rgba(0,0,0,0.55), 0 0 18px rgba(79,140,255,0.1)',
                   padding: 12,
                   zIndex: 100,
                 }}
               >
-                <div style={{ fontSize: 12, color: '#888', marginBottom: 6 }}>{t('enterUrl')}</div>
+                <div style={{ fontSize: 12, color: '#7d8db0', marginBottom: 6 }}>{t('enterUrl')}</div>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     type="text"
@@ -1608,27 +1621,21 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                     onChange={e => setUrlInput(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter') handleUrlSubmit(); }}
                     autoFocus
+                    className="tech-input"
                     style={{
                       flex: 1,
                       padding: '6px 8px',
-                      borderRadius: 4,
-                      border: '1px solid #444',
-                      background: '#111',
-                      color: '#eee',
+                      borderRadius: 6,
                       fontSize: 12,
-                      outline: 'none',
                     }}
                   />
                   <button
                     onClick={handleUrlSubmit}
                     disabled={!urlInput.trim() || urlFetching}
+                    className="tech-btn"
                     style={{
                       padding: '6px 12px',
-                      borderRadius: 4,
-                      border: 'none',
-                      background: urlInput.trim() ? '#1a73e8' : '#333',
-                      color: '#fff',
-                      cursor: urlInput.trim() ? 'pointer' : 'not-allowed',
+                      borderRadius: 6,
                       fontSize: 12,
                       whiteSpace: 'nowrap',
                     }}
@@ -1662,13 +1669,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             onClick={() => imageInputRef.current?.click()}
             disabled={!connected || streaming}
             title={t('attachImage')}
+            className={`tech-icon-btn${selectedImages.length > 0 ? ' tech-on' : ''}`}
             style={{
               padding: '8px 10px',
-              borderRadius: 8,
-              border: '1px solid #555',
-              background: selectedImages.length > 0 ? '#1e3a5a' : '#1a1a1a',
-              color: selectedImages.length > 0 ? '#8ab4f8' : '#aaa',
-              cursor: 'pointer',
               fontSize: 14,
               lineHeight: 1,
               flexShrink: 0,
@@ -1684,13 +1687,13 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             onClick={voiceOpen ? closeVoice : openVoice}
             disabled={!connected || (streaming && !voiceOpen)}
             title={voiceOpen ? t('voiceHangup') : t('voiceCall')}
+            className="tech-icon-btn"
             style={{
               padding: '8px 10px',
-              borderRadius: 8,
-              border: voiceOpen ? '1px solid #e53935' : '1px solid #555',
-              background: voiceOpen ? '#e53935' : '#1a1a1a',
-              color: voiceOpen ? '#fff' : '#aaa',
-              cursor: 'pointer',
+              border: voiceOpen ? '1px solid #fb5e5e' : undefined,
+              background: voiceOpen ? 'linear-gradient(135deg, #d84343, #fb5e5e)' : undefined,
+              color: voiceOpen ? '#fff' : undefined,
+              boxShadow: voiceOpen ? '0 0 14px rgba(251,94,94,0.4)' : undefined,
               fontSize: 14,
               lineHeight: 1,
               flexShrink: 0,
@@ -1711,18 +1714,18 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                   left: 0,
                   right: 0,
                   marginBottom: 4,
-                  background: '#1a1a1a',
-                  border: '1px solid #333',
-                  borderRadius: 8,
-                  boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                  background: '#131b2c',
+                  border: '1px solid rgba(79,140,255,0.28)',
+                  borderRadius: 10,
+                  boxShadow: '0 8px 28px rgba(0,0,0,0.55), 0 0 18px rgba(79,140,255,0.1)',
                   overflow: 'hidden',
                   zIndex: 100,
                 }}
               >
                 <div style={{
-                  padding: '5px 10px', fontSize: 10, color: '#666',
+                  padding: '5px 10px', fontSize: 10, color: '#7d8db0',
                   textTransform: 'uppercase', letterSpacing: '0.5px',
-                  borderBottom: '1px solid #2a2a2a',
+                  borderBottom: '1px solid rgba(120,140,180,0.18)',
                 }}>
                   {t('mentionHint')}
                 </div>
@@ -1734,8 +1737,8 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                     style={{
                       padding: '7px 10px', display: 'flex', alignItems: 'center', gap: 8,
                       cursor: 'pointer', fontSize: 13,
-                      background: idx === effectiveMentionIndex ? '#1e3a5a' : 'transparent',
-                      color: idx === effectiveMentionIndex ? '#eee' : '#bbb',
+                      background: idx === effectiveMentionIndex ? 'rgba(79,140,255,0.16)' : 'transparent',
+                      color: idx === effectiveMentionIndex ? '#dce7ff' : '#9cb0d4',
                     }}
                   >
                     <span style={{ fontSize: 12 }}>🌐</span>
@@ -1749,7 +1752,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             <input
               type="text"
               value={input}
-              onChange={(e) => { setInput(e.target.value); setMentionDismissed(false); }}
+              onChange={(e) => { setInput(e.target.value); dictation.noteManualInput(e.target.value); setMentionDismissed(false); }}
               onKeyDown={(e) => {
                 if (mentionOpen) {
                   if (e.key === 'ArrowDown') {
@@ -1777,31 +1780,28 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
               }}
               placeholder={connected ? t('typeMessage') : t('loading')}
               disabled={!connected || streaming}
+              className="tech-input"
               style={{
                 flex: 1,
-                padding: '8px 12px',
-                borderRadius: 8,
-                border: '1px solid #555',
-                background: '#1a1a1a',
-                color: '#eee',
+                padding: '9px 40px 9px 13px',
                 fontSize: 14,
-                outline: 'none',
                 minWidth: 0,
               }}
             />
+            <MicButton
+              listening={dictation.listening}
+              disabled={!connected || streaming}
+              onClick={dictation.toggle}
+            />
+            {dictation.countdown != null && (
+              <DictationChip seconds={dictation.countdown} onCancel={dictation.cancel} />
+            )}
           </div>
           {streaming ? (
             <button
               onClick={stopGeneration}
-              style={{
-                padding: '8px 20px',
-                borderRadius: 8,
-                border: 'none',
-                background: '#e53935',
-                color: '#fff',
-                cursor: 'pointer',
-                fontWeight: 600,
-              }}
+              className="tech-btn-danger"
+              style={{ padding: '9px 20px' }}
             >
               ⬛ {t('stop')}
             </button>
@@ -1809,16 +1809,10 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             <button
               onClick={sendMessage}
               disabled={!connected || (!input.trim() && selectedImages.length === 0)}
-              style={{
-                padding: '8px 20px',
-                borderRadius: 8,
-                border: 'none',
-                background: connected && (input.trim() || selectedImages.length > 0) ? '#1a73e8' : '#555',
-                color: '#fff',
-                cursor: connected && (input.trim() || selectedImages.length > 0) ? 'pointer' : 'not-allowed',
-              }}
+              className="tech-btn"
+              style={{ padding: '9px 22px' }}
             >
-              {t('send')}
+              {t('send')} ➤
             </button>
           )}
         </div>

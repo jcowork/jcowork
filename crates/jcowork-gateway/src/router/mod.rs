@@ -595,6 +595,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ws", get(ws_upgrade))
         // Full-duplex voice call channel
         .route("/api/voice", get(voice_upgrade))
+        .route("/api/voice/dictation", get(dictation_upgrade))
         .route("/api/voice/config", get(voice_config))
         // A4 voiceprint enrollment (normal user, not admin)
         .route(
@@ -883,6 +884,16 @@ async fn voice_upgrade(
     ws.on_upgrade(move |socket| {
         crate::voice::voice_ws_handler(socket, user_id, conv, state)
     })
+}
+
+/// Dictation-only channel: ASR transcripts back to the composer, no turn.
+async fn dictation_upgrade(
+    ws: WebSocketUpgrade,
+    axum::Extension(auth_user): axum::Extension<AuthUser>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let user_id = auth_user.user_id;
+    ws.on_upgrade(move |socket| crate::voice::dictation_ws_handler(socket, user_id, state))
 }
 
 /// Lets the frontend decide whether the voice call button is usable.
