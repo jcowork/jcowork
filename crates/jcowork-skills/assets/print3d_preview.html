@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D 打印模型预览</title>
+<style>
+  html,body{margin:0;height:100%;background:#0D1117;color:#E6EDF3;
+    font-family:'Inter',-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;overflow:hidden}
+  #gl{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  #gl.dragging{cursor:grabbing}
+  .hud{position:fixed;z-index:10;background:rgba(13,17,23,.78);border:1px solid #21262d;
+    border-radius:10px;padding:10px 14px;backdrop-filter:blur(6px);font-size:13px;line-height:1.7}
+  #info{top:16px;left:16px;max-width:320px}
+  #info h1{margin:0 0 4px;font-size:16px;color:#00BFFF;font-weight:600}
+  #info .dim{color:#8b949e}
+  #info .ok{color:#3fb950}
+  #hint{bottom:16px;left:50%;transform:translateX(-50%);color:#8b949e;white-space:nowrap}
+  #reset{position:fixed;top:16px;right:16px;z-index:10;background:rgba(13,17,23,.78);
+    border:1px solid #21262d;color:#E6EDF3;border-radius:8px;padding:7px 14px;font-size:13px;cursor:pointer}
+  #reset:hover{border-color:#00BFFF;color:#00BFFF}
+  #err{position:fixed;inset:0;display:none;place-items:center;color:#f85149;font-size:15px;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud" id="info"><h1 id="mname">模型</h1><div id="stats" class="dim">解析中…</div></div>
+<div class="hud" id="hint">拖动旋转 · 滚轮/双指缩放 · 双击重置视角</div>
+<button id="reset">重置视角</button>
+<div id="err"></div>
+<script>
+"use strict";
+// 由 3D打印建模 技能生成：两个占位符在生成时被替换为真实数据。
+var MODEL_NAME = "__MODEL_NAME__";
+var STL_BASE64 = "__STL_BASE64__";
+
+function fail(msg){
+  var e = document.getElementById('err');
+  e.textContent = msg; e.style.display = 'grid';
+  document.getElementById('stats').textContent = '加载失败';
+}
+
+// ── 解析二进制 STL ──
+function parseSTL(b64){
+  if (!b64 || b64.indexOf('__') === 0) throw new Error('STL 数据占位符未被替换');
+  var bin = atob(b64);
+  var buf = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  if (buf.length < 84) throw new Error('STL 文件过小');
+  var dv = new DataView(buf.buffer);
+  var n = dv.getUint32(80, true);
+  if (buf.length < 84 + n * 50) throw new Error('STL 数据不完整');
+  var data = new Float32Array(n * 18); // 每三角形 3 顶点 × (pos3+normal3)
+  var min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
+  for (var t = 0; t < n; t++){
+    var o = 84 + t * 50;
+    var nx = dv.getFloat32(o,true), ny = dv.getFloat32(o+4,true), nz = dv.getFloat32(o+8,true);
+    var l = Math.sqrt(nx*nx+ny*ny+nz*nz);
+    if (l < 1e-12){ nx = 0; ny = 0; nz = 1; } else { nx/=l; ny/=l; nz/=l; }
+    for (var v = 0; v < 3; v++){
+      var p = o + 12 + v * 12;
+      var x = dv.getFloat32(p,true), y = dv.getFloat32(p+4,true), z = dv.getFloat32(p+8,true);
+      var k = (t*3+v)*6;
+      data[k]=x; data[k+1]=y; data[k+2]=z; data[k+3]=nx; data[k+4]=ny; data[k+5]=nz;
+      if(x<min[0])min[0]=x; if(y<min[1])min[1]=y; if(z<min[2])min[2]=z;
+      if(x>max[0])max[0]=x; if(y>max[1])max[1]=y; if(z>max[2])max[2]=z;
+    }
+  }
+  return {data:data, count:n, min:min, max:max};
+}
+
+// ── 极简 mat4（列主序）──
+function perspective(fov, aspect, near, far){
+  var f = 1/Math.tan(fov/2), nf = 1/(near-far);
+  return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];
+}
+function lookAt(eye, c, up){
+  var zx=eye[0]-c[0], zy=eye[1]-c[1], zz=eye[2]-c[2];
+  var zl=Math.hypot(zx,zy,zz)||1; zx/=zl; zy/=zl; zz/=zl;
+  var xx=up[1]*zz-up[2]*zy, xy=up[2]*zx-up[0]*zz, xz=up[0]*zy-up[1]*zx;
+  var xl=Math.hypot(xx,xy,xz)||1; xx/=xl; xy/=xl; xz/=xl;
+  var yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+  return [xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+    -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1];
+}
+function mul(a,b){
+  var o = new Array(16);
+  for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++){
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  }
+  return o;
+}
+
+var model;
+try { model = parseSTL(STL_BASE64); } catch (e) { fail('STL 解析失败：' + e.message); }
+
+if (model){
+  document.getElementById('mname').textContent = MODEL_NAME.indexOf('__') === 0 ? '3D 模型预览' : MODEL_NAME;
+  var size = [model.max[0]-model.min[0], model.max[1]-model.min[1], model.max[2]-model.min[2]];
+  var center = [(model.min[0]+model.max[0])/2, (model.min[1]+model.max[1])/2, (model.min[2]+model.max[2])/2];
+  var radius = Math.hypot(size[0],size[1],size[2])/2 || 1;
+  document.getElementById('stats').innerHTML =
+    '尺寸 ' + size.map(function(v){return v.toFixed(1);}).join(' × ') + ' mm<br>' +
+    '三角形 ' + model.count.toLocaleString() + ' 个 · 单位 mm<br>' +
+    '<span class="ok">在 Bambu Studio 中切片后即可打印</span>';
+
+  var canvas = document.getElementById('gl');
+  var gl = canvas.getContext('webgl', {antialias:true}) || canvas.getContext('experimental-webgl');
+  if (!gl) fail('当前浏览器不支持 WebGL');
+
+  var VS = 'attribute vec3 aPos; attribute vec3 aNormal;' +
+    'uniform mat4 uMVP; varying vec3 vN;' +
+    'void main(){ vN = aNormal; gl_Position = uMVP * vec4(aPos,1.0); }';
+  var FS = 'precision mediump float; varying vec3 vN;' +
+    'uniform float uLit; uniform vec3 uColor; uniform vec3 uLight;' +
+    'void main(){' +
+    '  if (uLit < 0.5){ gl_FragColor = vec4(uColor,1.0); return; }' +
+    '  vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n;' +
+    '  float d = max(dot(n, normalize(uLight)), 0.0);' +
+    '  vec3 c = uColor * (0.32 + 0.68 * d);' +
+    '  gl_FragColor = vec4(c, 1.0); }';
+  function shader(type, src){
+    var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  var prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  var aPos = gl.getAttribLocation(prog,'aPos'), aNormal = gl.getAttribLocation(prog,'aNormal');
+  var uMVP = gl.getUniformLocation(prog,'uMVP'), uLit = gl.getUniformLocation(prog,'uLit'),
+      uColor = gl.getUniformLocation(prog,'uColor'), uLight = gl.getUniformLocation(prog,'uLight');
+
+  var modelBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, modelBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, model.data, gl.STATIC_DRAW);
+
+  // 打印床网格（256mm，随模型 XY 中心居中）
+  var BED = 256, STEP = 16, lines = [];
+  var gx = center[0], gy = center[1];
+  for (var i = -BED/2; i <= BED/2; i += STEP){
+    lines.push(gx+i, gy-BED/2, 0, gx+i, gy+BED/2, 0);
+    lines.push(gx-BED/2, gy+i, 0, gx+BED/2, gy+i, 0);
+  }
+  var gridArr = new Float32Array(lines.length / 3 * 6);
+  for (var j = 0; j < lines.length / 3; j++){
+    gridArr[j*6]=lines[j*3]; gridArr[j*6+1]=lines[j*3+1]; gridArr[j*6+2]=lines[j*3+2];
+    gridArr[j*6+3]=0; gridArr[j*6+4]=0; gridArr[j*6+5]=1;
+  }
+  var gridBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, gridArr, gl.STATIC_DRAW);
+  var gridCount = gridArr.length / 6;
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(0.051, 0.067, 0.09, 1);
+
+  // ── 相机与交互 ──
+  var HOME = {yaw: 0.8, pitch: 0.5, dist: radius / Math.tan(Math.PI/8) * 1.35};
+  var yaw = HOME.yaw, pitch = HOME.pitch, dist = HOME.dist;
+  function resetView(){ yaw = HOME.yaw; pitch = HOME.pitch; dist = HOME.dist; }
+  document.getElementById('reset').addEventListener('click', resetView);
+  canvas.addEventListener('dblclick', resetView);
+
+  var pointers = new Map(), pinchDist = 0;
+  canvas.addEventListener('pointerdown', function(e){
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+    canvas.classList.add('dragging');
+    if (pointers.size === 2){
+      var p = Array.from(pointers.values());
+      pinchDist = Math.hypot(p[0].x-p[1].x, p[0].y-p[1].y);
+    }
+  });
+  canvas.addEventListener('pointermove', function(e){
+    if (!pointers.has(e.pointerId)) return;
+    var prev = pointers.get(e.pointerId);
+    var dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+    if (pointers.size === 1){
+      yaw -= dx * 0.008;
+      pitch = Math.min(1.5, Math.max(-1.5, pitch + dy * 0.008));
+    } else if (pointers.size === 2){
+      var p = Array.from(pointers.values());
+      var d = Math.hypot(p[0].x-p[1].x, p[0].y-p[1].y);
+      if (pinchDist > 0) dist = Math.min(radius*20, Math.max(radius*0.4, dist * pinchDist / d));
+      pinchDist = d;
+    }
+  });
+  function endPointer(e){
+    pointers.delete(e.pointerId); pinchDist = 0;
+    if (pointers.size === 0) canvas.classList.remove('dragging');
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('wheel', function(e){
+    e.preventDefault();
+    dist = Math.min(radius*20, Math.max(radius*0.4, dist * (e.deltaY > 0 ? 1.12 : 0.89)));
+  }, {passive:false});
+
+  function resize(){
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h){ canvas.width = w; canvas.height = h; }
+  }
+  window.addEventListener('resize', resize);
+
+  function bindBuf(buf){
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(aNormal);
+    gl.vertexAttribPointer(aNormal, 3, gl.FLOAT, false, 24, 12);
+  }
+
+  function frame(){
+    resize();
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    var cp = Math.cos(pitch), sp = Math.sin(pitch);
+    var eye = [center[0] + dist*cp*Math.sin(yaw), center[1] - dist*cp*Math.cos(yaw), center[2] + dist*sp];
+    var aspect = canvas.width / Math.max(1, canvas.height);
+    var mvp = mul(perspective(Math.PI/4, aspect, Math.max(0.1, dist/100), dist*10 + radius*10),
+                  lookAt(eye, center, [0,0,1]));
+    gl.uniformMatrix4fv(uMVP, false, new Float32Array(mvp));
+    gl.uniform3f(uLight, 0.5, -0.6, 0.8);
+    // 网格
+    bindBuf(gridBuf);
+    gl.uniform1f(uLit, 0); gl.uniform3f(uColor, 0.16, 0.21, 0.27);
+    gl.drawArrays(gl.LINES, 0, gridCount);
+    // 模型
+    bindBuf(modelBuf);
+    gl.uniform1f(uLit, 1); gl.uniform3f(uColor, 0.0, 0.75, 1.0);
+    gl.drawArrays(gl.TRIANGLES, 0, model.count * 3);
+    requestAnimationFrame(frame);
+  }
+  if (gl) requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

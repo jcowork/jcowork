@@ -764,9 +764,9 @@ pub async fn run_turn(opts: AgentTurnOptions<'_>) -> AgentTurnResult {
 
 /// Filter tool schemas by enabled skills.
 ///
-/// Some tools are gated behind skills — they are only available when the
-/// corresponding skill is enabled by the user. This function returns only
-/// the tools that the user is allowed to use.
+/// Some tools are gated behind skills — they are only available when at
+/// least one of the corresponding skills is enabled by the user. This
+/// function returns only the tools that the user is allowed to use.
 pub fn filter_tools_by_skill(
     all_schemas: &[ToolDefinition],
     enabled_skill_ids: &HashSet<String>,
@@ -774,12 +774,14 @@ pub fn filter_tools_by_skill(
     all_schemas
         .iter()
         .filter(|t| {
-            let skill_required = match t.function.name.as_str() {
-                "web_search" => Some("builtin:web_search"),
-                "excel_db" => Some("builtin:excel_data"),
+            let skills_required: &[&str] = match t.function.name.as_str() {
+                "web_search" => &["builtin:web_search"],
+                "excel_db" => &["builtin:excel_data"],
                 // The Feishu skill owns the bot connection and the official
                 // CLI; without it the CLI tool would have no credentials.
-                "lark_cli" => Some("builtin:feishu"),
+                "lark_cli" => &["builtin:feishu"],
+                // Sandboxed workspace tools are shared by document authoring
+                // and 3D-print modeling (which writes and runs model scripts).
                 "file_read"
                 | "file_write"
                 | "file_list"
@@ -790,13 +792,13 @@ pub fn filter_tools_by_skill(
                 | "dir_create"
                 | "dir_list"
                 | "file_info"
-                | "shell" => Some("builtin:code_engineer"),
-                _ => None,
+                | "shell" => &["builtin:code_engineer", "builtin:print_3d"],
+                _ => &[],
             };
-            match skill_required {
-                Some(skill_id) => enabled_skill_ids.contains(skill_id),
-                None => true,
-            }
+            skills_required.is_empty()
+                || skills_required
+                    .iter()
+                    .any(|id| enabled_skill_ids.contains(*id))
         })
         .cloned()
         .collect()
