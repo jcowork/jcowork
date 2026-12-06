@@ -10,6 +10,7 @@
 // VoiceState transitions and forwards transcripts/reply text to the UI.
 
 import { WS_BASE } from '../config';
+import type { UiEvent } from './genUi';
 
 export type VoiceState = 'connecting' | 'listening' | 'thinking' | 'speaking';
 
@@ -33,6 +34,8 @@ export interface VoiceCallbacks {
   onTextDelta?: (content: string) => void;
   /** Reply turn finished (done) or interrupted (stopped/barge-in). */
   onTurnEnd?: () => void;
+  /** Generative-UI event acknowledgement from the voice channel. */
+  onUiAck?: (ok: boolean, error?: string) => void;
   onError?: (message: string) => void;
   /** Socket closed for any reason — the call is over. */
   onClose?: () => void;
@@ -102,6 +105,8 @@ export class VoiceClient {
   private nextPlayTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
   private turnDone = false;
+  // An agent turn is in flight on this channel (utterance or UI action).
+  private turnRunning = false;
 
   constructor(opts: VoiceClientOptions, cb: VoiceCallbacks) {
     this.opts = opts;
@@ -152,7 +157,7 @@ export class VoiceClient {
     };
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
-      let data: { type?: string; text?: string; content?: string; message?: string; data?: string };
+      let data: { type?: string; text?: string; content?: string; message?: string; data?: string; ok?: boolean; error?: string };
       try {
         data = JSON.parse(event.data);
       } catch {
@@ -180,6 +185,19 @@ export class VoiceClient {
     }
   }
 
+  /** Whether an agent turn is in flight on the call (blocks new UI actions). */
+  isTurnRunning(): boolean {
+    return this.turnRunning;
+  }
+
+  /** Generative-UI interaction during the call: value/context update the
+   *  shared conversation state; action runs a spoken turn on this channel. */
+  sendUiEvent(evt: UiEvent, model?: string): boolean {
+    if (this.closed || this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify({ type: 'ui_event', event: evt, model }));
+    return true;
+  }
+
   /** End the call: tell the server, then release mic + playback.
    *  Does NOT fire onClose — the initiator already knows; onClose is reserved
    *  for unexpected/server-side disconnects. */
@@ -198,7 +216,7 @@ export class VoiceClient {
 
   // ── Server events ──
 
-  private handleEvent(data: { type?: string; text?: string; content?: string; message?: string; data?: string }) {
+  private handleEvent(data: { type?: string; text?: string; content?: string; message?: string; data?: string; ok?: boolean; error?: string }) {
     switch (data.type) {
       case 'voice_ready':
         this.ready = true;
@@ -206,6 +224,7 @@ export class VoiceClient {
         break;
       case 'user_speaking':
         // Barge-in: the previous reply (if any) is cut short.
+        this.turnRunning = false;
         this.flushPlayback();
         this.cb.onTurnEnd?.();
         this.cb.onState?.('listening');
@@ -215,8 +234,20 @@ export class VoiceClient {
         break;
       case 'asr_final':
         this.turnDone = false;
+        this.turnRunning = true;
         this.cb.onAsrFinal?.(data.text ?? '');
         this.cb.onState?.('thinking');
+        break;
+      case 'ui_turn':
+        // A generative-UI action started a turn on the call: surface the
+        // canonical action message as the user bubble, same as an utterance.
+        this.turnDone = false;
+        this.turnRunning = true;
+        this.cb.onAsrFinal?.(data.text ?? '');
+        this.cb.onState?.('thinking');
+        break;
+      case 'ui_event_ack':
+        this.cb.onUiAck?.(data.ok !== false, data.error);
         break;
       case 'asr_ignored':
         // Semantic gate dropped the utterance (mic noise / meaningless):
@@ -238,11 +269,13 @@ export class VoiceClient {
         break;
       case 'done':
         this.turnDone = true;
+        this.turnRunning = false;
         this.cb.onTurnEnd?.();
         this.maybeIdle();
         break;
       case 'stopped':
         this.turnDone = true;
+        this.turnRunning = false;
         this.flushPlayback();
         this.cb.onTurnEnd?.();
         this.cb.onState?.('listening');

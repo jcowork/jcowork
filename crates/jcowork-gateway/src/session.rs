@@ -10,6 +10,8 @@ use tokio::task::JoinHandle;
 use jcowork_agent::r#loop::{AgentOutput, UserMessage};
 use jcowork_llm::provider::ChatMessage;
 
+use crate::gen_ui::{UiState, STATE_TTL};
+
 /// Handle to a running UserActor.
 pub struct UserActorHandle {
     pub user_id: String,
@@ -131,6 +133,9 @@ pub struct SessionManager {
     actors: DashMap<String, Arc<UserActorHandle>>,
     /// Running (or recently finished) agent tasks keyed by conversation id.
     tasks: DashMap<String, Arc<RunningTask>>,
+    /// Generative-UI control/context state keyed by conversation id. Lives
+    /// here (not on the connection) so it survives reconnects.
+    ui_states: DashMap<String, Arc<Mutex<UiState>>>,
 }
 
 impl SessionManager {
@@ -138,6 +143,7 @@ impl SessionManager {
         Self {
             actors: DashMap::new(),
             tasks: DashMap::new(),
+            ui_states: DashMap::new(),
         }
     }
 
@@ -177,6 +183,18 @@ impl SessionManager {
         let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(3600);
         self.tasks.retain(|_, t| t.is_running() || t.created_at > cutoff);
         self.tasks.insert(conv.to_string(), task);
+    }
+
+    /// Get (or create) the generative-UI state of a conversation, pruning
+    /// entries untouched for longer than the state TTL (bounded memory).
+    pub fn ui_state(&self, conv: &str) -> Arc<Mutex<UiState>> {
+        self.ui_states.retain(|_, s| {
+            s.lock().map(|g| g.updated_at.elapsed() < STATE_TTL).unwrap_or(true)
+        });
+        self.ui_states
+            .entry(conv.to_string())
+            .or_default()
+            .clone()
     }
 }
 

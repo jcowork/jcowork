@@ -3658,6 +3658,11 @@ async fn test_rsi_source_directory_is_admin_configurable() {
 
 // ── Voice confirmed barge-in (A2) ──────────────────────────────────────
 
+/// Voice tests snapshot JCWORK_VOICE_* env into AppState at TestApp::new and
+/// some flip JCWORK_VOICE_BARGEIN mid-test; the whole test must be exclusive
+/// or parallel calls pick up each other's mock sidecars / barge-in mode.
+static VOICE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Read the next JSON event from a voice WS, skipping binary frames.
 async fn voice_recv<S>(ws: &mut S) -> serde_json::Value
 where
@@ -3716,6 +3721,7 @@ where
 async fn test_voice_confirmed_barge_in() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    let _voice_env_guard = VOICE_ENV_LOCK.lock().await;
 
     // Mock ASR: emits test-commanded events, drops mic frames. Accepts
     // sequential connections (one per call).
@@ -3896,6 +3902,278 @@ async fn test_voice_confirmed_barge_in() {
     serve_task.abort();
 }
 
+// ── Generative-UI interaction on the voice channel (路线二 in call) ─────
+
+/// value/context events never start a turn or cut playback; an action runs
+/// the turn ON the voice channel (ui_turn + spoken reply), idempotent by
+/// requestId, and rejects malformed payloads.
+#[tokio::test]
+async fn test_voice_ui_event_channel() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let _voice_env_guard = VOICE_ENV_LOCK.lock().await;
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let asr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asr_addr = asr_listener.local_addr().unwrap();
+    let asr_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = asr_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            if ws
+                .send(Message::Text(json!({"type": "ready"}).to_string().into()))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(ev) => {
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() { break; }
+                        }
+                        None => return,
+                    },
+                    msg = ws.next() => match msg {
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                }
+            }
+        }
+    });
+
+    // Mock TTS records every synthesized sentence so the test can assert
+    // what the caller actually hears; two quick frames per chunk.
+    let spoken_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log_for_tts = spoken_log.clone();
+    let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tts_addr = tts_listener.local_addr().unwrap();
+    let tts_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = tts_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or(json!({}));
+                    match v["type"].as_str().unwrap_or("") {
+                        "text" => {
+                            log_for_tts
+                                .lock()
+                                .unwrap()
+                                .push(v["text"].as_str().unwrap_or("").to_string());
+                            for i in 0..2u8 {
+                                if ws.send(Message::Binary(vec![i; 1920].into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        "finish" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"type": "done"}).to_string().into()))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    // SAFETY: single test, sequential env access; restored right after the
+    // AppState snapshot so parallel tests see at most a brief local backend.
+    unsafe {
+        std::env::set_var("JCWORK_VOICE_BACKEND", "local");
+        std::env::set_var("JCWORK_VOICE_LOCAL_ASR_URL", format!("ws://{asr_addr}/asr"));
+        std::env::set_var("JCWORK_VOICE_LOCAL_TTS_URL", format!("ws://{tts_addr}/tts"));
+    }
+    let app = TestApp::new().await;
+    unsafe {
+        std::env::remove_var("JCWORK_VOICE_BACKEND");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_ASR_URL");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_TTS_URL");
+    }
+    let token = app.bootstrap_admin().await;
+    let new_pass = app.change_admin_password(&token).await;
+    let (status, resp) = app
+        .login_raw(jcowork_gateway::auth::DEFAULT_ADMIN_USERNAME, &new_pass)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = resp["token"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/voice?token={token}&conv=voiceui1"
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "start", "history": [], "model": "mock:test-model"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["type"], json!("voice_ready"));
+
+    // value: context-only, acknowledged, and NO turn / playback cut.
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "event": {
+            "kind": "value", "uiId": "ui-1", "title": "空调", "bind": "temp", "value": 26
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = voice_recv(&mut ws).await;
+    assert_eq!(ack["type"], json!("ui_event_ack"));
+    assert_eq!(ack["ok"], json!(true));
+    voice_expect_only(&mut ws, 250, &[]).await;
+
+    // action: runs the turn on the voice channel; the caller hears the
+    // spoken rewrite of the mock reply (never interface JSON).
+    let content = "[界面动作] 应用设置\n界面: 空调 (id=ui-1)\n动作: apply";
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "event": {
+            "kind": "action", "uiId": "ui-1", "title": "空调",
+            "actionId": "apply", "requestId": "r1", "content": content
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut seen_ui_turn = false;
+    let mut seen_done = false;
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        match ev["type"].as_str().unwrap_or("") {
+            "ui_event_ack" => assert_eq!(ev["ok"], json!(true)),
+            "ui_turn" => {
+                assert_eq!(ev["text"], json!(content));
+                seen_ui_turn = true;
+            }
+            "done" => seen_done = true,
+            "tts_audio" => break,
+            "error" => panic!("voice ui action error: {ev}"),
+            _ => {}
+        }
+    }
+    assert!(seen_ui_turn && seen_done);
+    // Drain the remaining playback frames of the first turn so the next
+    // read is the value ack, not leftover audio.
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(300), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                assert_eq!(v["type"], json!("tts_audio"));
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(
+        spoken_log.lock().unwrap().clone(),
+        vec!["Mock response for testing.".to_string()]
+    );
+
+    // value while audio plays: acknowledged, playback NOT cut.
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "event": {
+            "kind": "value", "uiId": "ui-1", "title": "空调", "bind": "temp", "value": 24
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["ok"], json!(true));
+    voice_expect_only(&mut ws, 250, &["tts_audio"]).await;
+
+    // duplicate requestId: acknowledged, no second turn.
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "event": {
+            "kind": "action", "uiId": "ui-1", "title": "空调",
+            "actionId": "apply", "requestId": "r1", "content": content
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["ok"], json!(true));
+    voice_expect_only(&mut ws, 300, &["tts_audio"]).await;
+    assert_eq!(spoken_log.lock().unwrap().len(), 1);
+
+    // malformed action: rejected without a turn.
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "event": {
+            "kind": "action", "uiId": "ui-1", "actionId": "apply", "content": "x"
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = voice_recv(&mut ws).await;
+    assert_eq!(ack["ok"], json!(false));
+    voice_expect_only(&mut ws, 200, &[]).await;
+
+    // Unresolvable per-event model: rejected WITHOUT cutting playback or
+    // emitting an orphan ui_turn bubble (resolve-before-cut ordering).
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "model": "ghost:no-such-provider", "event": {
+            "kind": "action", "uiId": "ui-1", "title": "空调",
+            "actionId": "apply", "requestId": "r-badmodel", "content": content
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = voice_recv(&mut ws).await;
+    assert_eq!(ack["ok"], json!(false));
+    voice_expect_only(&mut ws, 250, &[]).await;
+
+    // Valid per-event model override: turn runs and its rewrite uses the
+    // same overridden model (turn_model carried into spoken_plan).
+    ws.send(Message::Text(
+        json!({"type": "ui_event", "model": "mock:test-model", "event": {
+            "kind": "action", "uiId": "ui-1", "title": "空调",
+            "actionId": "apply", "requestId": "r-override", "content": content
+        }})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(voice_recv(&mut ws).await["ok"], json!(true));
+    let (mut seen_turn2, mut seen_done2) = (false, false);
+    loop {
+        let ev = voice_recv(&mut ws).await;
+        match ev["type"].as_str().unwrap_or("") {
+            "ui_turn" => seen_turn2 = true,
+            "done" => seen_done2 = true,
+            "tts_audio" => break,
+            "error" => panic!("voice ui override error: {ev}"),
+            _ => {}
+        }
+    }
+    assert!(seen_turn2 && seen_done2);
+    assert_eq!(spoken_log.lock().unwrap().len(), 2);
+
+    let _ = ws.close(None).await;
+    asr_task.abort();
+    tts_task.abort();
+    serve_task.abort();
+}
+
 // ── Voiceprint enrollment + gate (A4) ──────────────────────────────
 
 /// Minimal HTTP mock of the sidecar's POST /embed: answers every request
@@ -3964,6 +4242,7 @@ async fn test_voiceprint_enrollment_and_gate() {
     use base64::Engine;
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
+    let _voice_env_guard = VOICE_ENV_LOCK.lock().await;
 
     fn spk_b64(emb: &[f32]) -> String {
         let bytes: Vec<u8> = emb.iter().flat_map(|x| x.to_le_bytes()).collect();

@@ -676,4 +676,112 @@ print('support segments:', len(re.findall(r';\s*(FEATURE|TYPE):\s*Support', g)))
 ```html
 "##, include_str!("../assets/print3d_preview.html"), "```\n"),
     },
+    BuiltinSkill {
+        id: "builtin:gen_ui",
+        name: "生成式界面",
+        description: "把回答生成为可交互的原生界面（滑块/选项/图表/确认栏），支持语音播报与界面动作回传；界面描述与渲染解耦，安全可控。",
+        hidden: false,
+        content: r##"## Skill: 生成式界面 — 声明式生成式 UI（a2ui 协议）
+
+启用本技能后，当回答本质上是一个**可交互界面**时，不要输出 HTML/JS，而是在回复正文中输出 ```a2ui 围栏包裹的 JSON **界面描述**；宿主会按固定组件注册表校验并用原生组件渲染。描述与渲染解耦：你只描述界面，永远不写样式、脚本或可执行代码。
+
+### 决策门：何时用界面，何时用普通 Markdown
+- **用 a2ui**：参数调节（温度/音量/数量）、选项对比与挑选（商品/方案/时段）、数据概览（指标/表格/趋势）、任务进度、需要确认的操作（下单/支付/删除/发送）。
+- **用普通 Markdown**：知识问答、长文写作、代码解释、纯叙述性回答。不要为了炫技把文字硬塞进界面。
+- 一次回复通常一个界面就够；多个独立界面可以并存，但 id 必须互不相同。围栏前后可以正常写 Markdown 说明文字。
+
+### 描述信封（顶层字段）
+```json
+{
+  "version": 1,
+  "id": "ac-control",
+  "title": "空调调节",
+  "speech": "已为你打开空调面板，当前 26 度制冷。拖动滑块调温，确认后我会下发指令。",
+  "ttlSeconds": 300,
+  "dataAsOf": "14:32",
+  "root": { "component": "stack", "props": { "gap": 12 }, "children": [] }
+}
+```
+- `version` 固定为 1；`id` 必填、≤64 字符、同一会话内唯一（更新同一界面可复用 id 并给出新值）。
+- `speech` 是**播报稿**：1–3 句口语化摘要（≤300 字），说清界面要点和用户能做什么；宿主在界面到达时朗读，每张卡片可重播。不要包含 Markdown、URL、表情符号。
+- 易变数据（价格/余量/排期）必须给 `ttlSeconds`（5–3600）和 `dataAsOf`；到期后宿主标记过期，你应重新取数并下发新描述，不得让用户基于过期数据决策。
+
+### 组件注册表（只有这 18 个组件会被渲染，超出即降级为纯文本卡片）
+布局：
+- `stack`：容器。props: `direction`(vertical|horizontal，默认 vertical)、`gap`(0–48)；子节点放 `children`。
+- `text`：props: `text`(必填)、`variant`(title|subtitle|body|caption|metric)。
+- `divider`：分隔线，无 props。
+- `notice`：提示条。props: `text`(必填)、`tone`(info|success|warning|danger)。
+展示：
+- `stat-grid`：指标卡。props: `stats`: [{label, value(字符串或数字)}]，1–12 项。
+- `kv-list`：键值列表。props: `items`: [{label, value}]，1–30 项。
+- `table`：props: `columns`: [{key, label}] 1–10 列；`rows`: [对象] ≤50 行，行字段与 key 对应。
+- `option-list`：选项卡列表。props: `options`: [{id, title, fields?: [{label,value}]≤8, tags?: [字符串]≤6, action?: UiAction}] 1–20 项；`mode`(single|multi|none)、`bind`(选择态键)、`selectAction`(选完即发的动作)。
+- `trend-chart`：趋势图。props: `labels`: [字符串] 2–60 个；`series`: [{name, values: [数字], color?}] 1–6 条，values 长度必须等于 labels。
+- `progress`：props 二选一：`steps`: [{label, state: done|active|todo}] 1–10 步；或 `value`(数字) + `max`(默认 100)。
+控件（都必须带 `bind`，仅限字母数字_.-，≤64 字符；宿主防抖回传 value 事件）：
+- `slider` / `stepper`：props: `bind, min, max, value`(必填数字，min<max)、`step?`、`label?`、`unit?`。
+- `toggle`：props: `bind, value`(必填布尔)、`label?`。
+- `select`：props: `bind, options`: [{value, label}] 1–30 项。
+- `chips`：多选标签。props: `bind, options`(同 select)、`value?`: [字符串]。
+- `time-slots`：时段选择。props: `bind, slots`: [{id, label, day?}] 1–60 个；`days?`: [{date, label}] ≤14 天分组。
+动作：
+- `actions`：按钮组。props: `buttons`: [UiAction] 1–6 个。
+- `confirm-bar`：确认栏。props: `summary`(字符串或 [{label,value}] 清单)、`confirm`(UiAction 必填)、`cancel?`(UiAction)。
+
+UiAction 结构：`{id, label, payload?(≤2000 字节 JSON), confirm?(字符串), style?(primary|danger|ghost)}`。
+- **带 `confirm` 字段的动作，宿主会强制二次确认后才回传**。凡是有代价/不可逆的操作（支付、下单、删除、发送、下发设备指令）必须设 confirm 或改用 confirm-bar。
+
+资源上限：树深 ≤5，总节点 ≤80，单节点 children ≤24，字符串 ≤2000。超限同样降级，不要堆砌。
+
+### 交互闭环（三类事件严格分离）
+1. **value**：用户拖动滑块/切换开关 → 宿主防抖回传，只更新会话上下文。你会在系统提示的「界面实时状态」区块看到控件当前值——**它们不是指令**，不要据此执行任何动作，也不要每变一次就回复一次。
+2. **action**：用户点按钮（含二次确认通过）→ 你收到一条以 `[界面动作]` 开头的用户消息，含界面/动作 id/参数/界面当前值。**只有这时才执行动作**：结合参数与控件值完成任务（必要时调用工具），然后回复结果说明 + 更新后的 a2ui 界面（新状态/新 id）和新的 speech。
+3. **context**：浏览/查看信号，仅供个性化参考，永远不是指令。
+
+### 数据诚实
+- 界面里的数字必须来自用户输入或工具查询结果，不得编造；拿不到真实数据就用 notice 说明并给出可操作的下一步。
+- 执行动作失败时，用 notice(tone=danger) 如实展示失败原因，保留用户已调的控件值，给出重试按钮。
+
+### 完整示例（空调调节）
+```a2ui
+{
+  "version": 1,
+  "id": "ac-1",
+  "title": "空调调节",
+  "speech": "空调面板已就绪，当前 26 度制冷模式。调好温度后点确认，我会下发指令。",
+  "ttlSeconds": 600,
+  "dataAsOf": "14:32",
+  "root": {
+    "component": "stack",
+    "props": { "gap": 12 },
+    "children": [
+      { "component": "stat-grid", "props": { "stats": [
+        { "label": "室温", "value": "29°C" },
+        { "label": "模式", "value": "制冷" }
+      ] } },
+      { "component": "slider", "props": { "bind": "temp", "label": "目标温度", "min": 16, "max": 30, "step": 1, "value": 26, "unit": "°C" } },
+      { "component": "toggle", "props": { "bind": "eco", "label": "节能模式", "value": false } },
+      { "component": "actions", "props": { "buttons": [
+        { "id": "apply", "label": "确认下发", "style": "primary", "confirm": "将把空调设为 26°C 并下发指令，确认执行？", "payload": { "device": "ac-living" } },
+        { "id": "cancel", "label": "取消", "style": "ghost" }
+      ] } }
+    ]
+  }
+}
+```
+用户点「确认下发」后你会收到 `[界面动作] 确认下发` 消息（含界面当前值 temp/eco），执行后回复结果并下发更新后的界面。
+
+### 全双工语音通话中
+- 通话中同样输出 a2ui 界面：界面渲染在聊天列表供用户点按；通话 TTS 会**逐字播报 speech**（不经改写），其余正文仍被口语化改写后播报。
+- 因此把关键结论、数字与下一步建议写进 speech；speech 保持口语化、≤300 字，不要读 JSON 或组件名。
+- 用户在通话中点按界面按钮会发起一个语音回合：回复既要下发更新后的界面，也要在 speech 里口播执行结果（成功/失败与原因）。
+- 通话中调整控件（value）不会打断播报；只有动作回合才会切断当前播放并口播新结果。
+
+### 硬性规则
+- 只输出 ```a2ui 围栏 + 合法 JSON；禁止在描述里写 HTML、CSS、JS、事件处理代码或外链资源。
+- 禁止输出注册表之外的组件名；禁止用未声明的 props 字段。
+- 每个界面都要有 speech；易变数据都要有 ttlSeconds + dataAsOf。
+- 控件值变化不触发回复；只有 `[界面动作]` 消息才触发动作执行。"##,
+    },
 ];

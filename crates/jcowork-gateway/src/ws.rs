@@ -48,6 +48,8 @@ pub struct WsInput {
     pub context_documents: Option<Vec<ContextDocument>>,
     pub history: Option<Vec<HistoryMessage>>,
     pub images: Option<Vec<ImageAttachment>>,
+    /// Generative-UI interaction payload (`type: "ui_event"`).
+    pub event: Option<crate::gen_ui::UiEvent>,
 }
 
 /// An image attached to a chat message (data = data URL, e.g. "data:image/png;base64,...").
@@ -318,6 +320,11 @@ pub async fn ws_handler(
     // Conversation history for this connection
     let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
 
+    // Model of the most recent chat turn on this connection. UI action
+    // events carry no model of their own; they must run on the model the
+    // user is chatting with, not the deployment default.
+    let mut last_chat_model: Option<String> = None;
+
     // HTML contexts converted from uploaded images (name, html).
     // Re-injected into the system prompt on every message since the
     // system prompt is reset each turn.
@@ -383,7 +390,7 @@ pub async fn ws_handler(
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         // Parse incoming message
-                        let input: WsInput = match serde_json::from_str(&text) {
+                        let mut input: WsInput = match serde_json::from_str(&text) {
                             Ok(v) => v,
                             Err(_) => {
                                 let _ = ws_sender.send(Message::Text(
@@ -503,10 +510,90 @@ pub async fn ws_handler(
                             continue;
                         }
 
+                        // ── Generative-UI interaction channel (声明式协议) ──
+                        // value/context only update conversation state (never a
+                        // turn); action becomes a normal agent turn whose user
+                        // message is the canonical `[界面动作]` content.
+                        if input.msg_type.as_deref() == Some("ui_event") {
+                            let ack = |ok: bool, error: Option<String>| {
+                                serde_json::json!({"type": "ui_event_ack", "ok": ok, "error": error})
+                            };
+                            let Some(ev) = input.event.take() else {
+                                let _ = ws_sender.send(Message::Text(
+                                    ack(false, Some("event 缺失".into())).to_string().into(),
+                                )).await;
+                                continue;
+                            };
+                            let state = session_manager.ui_state(&conv);
+                            match ev.kind.as_str() {
+                                "value" | "context" => {
+                                    let result = {
+                                        let mut s = state.lock().unwrap();
+                                        if ev.kind == "value" { s.apply_value(&ev) } else { s.apply_context(&ev) }
+                                    };
+                                    let msg = match result {
+                                        Ok(()) => ack(true, None),
+                                        Err(e) => ack(false, Some(e)),
+                                    };
+                                    let _ = ws_sender.send(Message::Text(msg.to_string().into())).await;
+                                    continue;
+                                }
+                                "action" => {
+                                    if let Err(e) = crate::gen_ui::UiState::validate_action(&ev) {
+                                        let _ = ws_sender.send(Message::Text(
+                                            ack(false, Some(e)).to_string().into(),
+                                        )).await;
+                                        continue;
+                                    }
+                                    // Busy: reject WITHOUT consuming the idempotency
+                                    // key so the client can retry the same requestId.
+                                    if session_manager.get_task(&conv).map(|t| t.is_running()).unwrap_or(false) {
+                                        let _ = ws_sender.send(Message::Text(
+                                            ack(false, Some("当前对话已有任务正在运行，请等待完成后再试".into())).to_string().into(),
+                                        )).await;
+                                        continue;
+                                    }
+                                    let duplicate = {
+                                        let mut s = state.lock().unwrap();
+                                        let dup = s.seen_request(&ev.request_id);
+                                        if !dup {
+                                            s.apply_action(&ev);
+                                        }
+                                        dup
+                                    };
+                                    if duplicate {
+                                        // Idempotent replay — acknowledge, no new turn.
+                                        let _ = ws_sender.send(Message::Text(
+                                            ack(true, None).to_string().into(),
+                                        )).await;
+                                        continue;
+                                    }
+                                    // Fall through to the normal turn path with the
+                                    // canonical action content as the user message
+                                    // (matches the client's persisted bubble and the
+                                    // background-task fingerprint).
+                                    input.content = Some(ev.content.clone());
+                                    input.msg_type = None;
+                                    input.images = None;
+                                    input.context_documents = None;
+                                    if input.model.is_none() {
+                                        input.model = last_chat_model.clone();
+                                    }
+                                }
+                                other => {
+                                    let _ = ws_sender.send(Message::Text(
+                                        ack(false, Some(format!("未知事件类型 {}", other))).to_string().into(),
+                                    )).await;
+                                    continue;
+                                }
+                            }
+                        }
+
                         let user_content = input.content.clone().unwrap_or_default();
 
                         // Resolve model early — image handling needs it too
                         let model_str = input.model.as_deref().unwrap_or(&default_model);
+                        last_chat_model = Some(model_str.to_string());
 
                         // Reject a new task while one is already running for this
                         // conversation; adopt the finished task's history so
@@ -533,6 +620,16 @@ pub async fn ws_handler(
                         // Reset system prompt (in case previous message had docs appended)
                         if !history.is_empty() {
                             history[0].content = system_prompt.clone();
+                        }
+
+                        // Inject live generative-UI state (control values +
+                        // browsing context). Reference only — the block itself
+                        // marks it as non-instructions.
+                        let ui_block = session_manager.ui_state(&conv).lock().unwrap().prompt_block();
+                        if let Some(block) = ui_block {
+                            if !history.is_empty() {
+                                history[0].content.push_str(&block);
+                            }
                         }
 
                         // ── Handle image attachments ──

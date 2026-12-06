@@ -13,6 +13,11 @@ import {
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
 import VoiceCall from './VoiceCall';
+import type { VoiceClient } from '../utils/voiceClient';
+import GenUiCard, { GenUiSkeleton, GenUiDegraded } from './GenUi';
+import { parseSegments, collectSpeeches } from '../utils/genUi';
+import type { UiEvent } from '../utils/genUi';
+import { Broadcaster, loadBroadcastPref, saveBroadcastPref } from '../utils/broadcast';
 
 interface ContextDoc {
   name: string;
@@ -146,6 +151,38 @@ function loadMessages(userId: string, conversationId: string): Message[] {
   return (conv?.messages ?? []).filter((m) => !m.streaming);
 }
 
+// Assistant message body: markdown segments render normally; ```a2ui blocks
+// render as native interactive cards (declarative protocol — the model never
+// supplies HTML/JS). Parsing is memoized per content so streaming deltas only
+// re-parse the message being written.
+function AssistantBody({ content, streaming, createdAt, busy, onEvent, onReplay }: {
+  content: string;
+  streaming: boolean;
+  createdAt: number;
+  busy: boolean;
+  onEvent: (evt: UiEvent) => void;
+  onReplay: (speech: string) => void;
+}) {
+  const segments = useMemo(() => parseSegments(content, streaming), [content, streaming]);
+  if (segments.length === 1 && segments[0].type === 'markdown') {
+    return <ReactMarkdown remarkPlugins={[remarkGfm]}>{segments[0].text}</ReactMarkdown>;
+  }
+  return (
+    <>
+      {segments.map((seg, i) => {
+        if (seg.type === 'markdown') {
+          return <ReactMarkdown key={i} remarkPlugins={[remarkGfm]}>{seg.text}</ReactMarkdown>;
+        }
+        if (seg.type === 'ui') {
+          return <GenUiCard key={`${seg.desc.id}-${i}`} desc={seg.desc} createdAt={createdAt} busy={busy} onEvent={onEvent} onReplay={onReplay} />;
+        }
+        if (seg.type === 'ui_pending') return <GenUiSkeleton key={i} />;
+        return <GenUiDegraded key={i} reason={seg.reason} raw={seg.raw} title={seg.title} speech={seg.speech} />;
+      })}
+    </>
+  );
+}
+
 export default function Chat({ userId, token, conversationId, onConversationsSync, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
   const t = useT();
   const [messages, setMessages] = useState<Message[]>(() => loadMessages(userId, conversationId));
@@ -232,6 +269,25 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
   // Voice call overlay + server-side availability (null = not yet fetched)
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean | null>(null);
+
+  // ── 播报 (generative-UI spoken broadcast) ──
+  // Platform TTS reads each interface's `speech` script when the turn lands.
+  // Global mute toggle in the header; per-card replay stays available.
+  const [broadcastOn, setBroadcastOn] = useState(() => loadBroadcastPref(userId));
+  const broadcasterRef = useRef<Broadcaster | null>(null);
+  if (!broadcasterRef.current) broadcasterRef.current = new Broadcaster();
+  const broadcastOnRef = useRef(broadcastOn);
+  broadcastOnRef.current = broadcastOn;
+  const voiceOpenRef = useRef(voiceOpen);
+  voiceOpenRef.current = voiceOpen;
+  // Live call client (set by VoiceCall): while a call is open, generative-UI
+  // events ride the voice channel so action replies are spoken in the call.
+  const voiceClientRef = useRef<VoiceClient | null>(null);
+  const accountActiveRef = useRef(accountActive);
+  accountActiveRef.current = accountActive;
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const lastSpokenRef = useRef('');
   // Switching accounts ends this account's call: the mic belongs to the
   // active conversation, and a hidden live call would keep playing answers
   // over the new account's call (double playback, mutual barge-in).
@@ -262,6 +318,8 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
     setUrlInput('');
     setShowFullHistory(false);
     setVoiceOpen(false);
+    broadcasterRef.current?.cancel();
+    lastSpokenRef.current = '';
   }
 
   const connect = useCallback(() => {
@@ -341,6 +399,29 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
           }
           return prev;
         });
+        // 播报：once the turn completes, read the interface's spoken script.
+        // Deferred so the persisted-messages mirror has flushed; gated on
+        // visibility/account and never doubles the live voice call's TTS.
+        window.setTimeout(() => {
+          if (!broadcastOnRef.current || !visibleRef.current || !accountActiveRef.current || voiceOpenRef.current) return;
+          const last = [...messagesRef.current].reverse().find((m) => m.role === 'assistant' && !m.streaming);
+          if (!last) return;
+          const fingerprint = `${last.timestamp}:${last.content.length}`;
+          if (lastSpokenRef.current === fingerprint) return;
+          const speeches = collectSpeeches(last.content);
+          if (speeches.length === 0) return;
+          lastSpokenRef.current = fingerprint;
+          const ok = broadcasterRef.current?.speak(speeches.join(' '));
+          if (!ok) {
+            setStatusMsg(t('broadcastUnavailable'));
+            window.setTimeout(() => setStatusMsg(''), 4000);
+          }
+        }, 80);
+      } else if (data.type === 'ui_event_ack') {
+        if (data.ok === false) {
+          setStatusMsg(data.error || 'UI event rejected');
+          window.setTimeout(() => setStatusMsg(''), 3000);
+        }
       } else if (data.type === 'tool_call_start') {
         let argsDisplay = '';
         if (data.arguments) {
@@ -419,6 +500,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
     return () => {
       mountedRef.current = false;
       wsRef.current?.close();
+      broadcasterRef.current?.cancel();
     };
   }, [connect]);
 
@@ -587,7 +669,82 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
 
   const stopGeneration = () => {
     if (!streaming) return;
+    broadcasterRef.current?.cancel();
     wsRef.current?.send(JSON.stringify({ type: 'stop' }));
+  };
+
+  // ── Generative-UI interaction loop ──
+  // value/context events only update server-side context (no agent turn);
+  // action events become a structured user message and run a normal turn,
+  // so the persisted bubble matches the gateway's task fingerprint.
+  const handleUiEvent = (evt: UiEvent) => {
+    // During a live call the voice channel owns the turn: its reply is
+    // spoken through the call TTS and barge-in semantics stay consistent.
+    // The user bubble arrives back as a `ui_turn` event, not optimistically.
+    const vc = voiceOpenRef.current ? voiceClientRef.current : null;
+    if (vc) {
+      if (evt.kind === 'action' && vc.isTurnRunning()) {
+        setStatusMsg(t('uiBusy'));
+        window.setTimeout(() => setStatusMsg(''), 3000);
+        return;
+      }
+      let vmodel: string | undefined;
+      if (evt.kind === 'action') {
+        const saved = localStorage.getItem(`jcowork_model_${userId}`);
+        if (saved) {
+          try {
+            const parsed = JSON.parse(saved);
+            if (parsed.provider && parsed.model) vmodel = `${parsed.provider}:${parsed.model}`;
+          } catch {}
+        }
+      }
+      if (!vc.sendUiEvent(evt, vmodel)) {
+        setStatusMsg(t('uiVoiceOffline'));
+        window.setTimeout(() => setStatusMsg(''), 3000);
+      }
+      return;
+    }
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (evt.kind === 'action') {
+      if (streamingRef.current) {
+        setStatusMsg(t('uiBusy'));
+        window.setTimeout(() => setStatusMsg(''), 3000);
+        return;
+      }
+      const msg: Message = { role: 'user', content: evt.content, timestamp: Date.now() };
+      setMessages((prev) => [...prev, msg]);
+      setStreaming(true);
+      onConversationsSync?.(userId, touchConversation(userId, conversationId));
+    }
+    // Action turns must run on the model the user chats with (same source
+    // as sendMessage); value/context events never start a turn.
+    let model: string | undefined;
+    if (evt.kind === 'action') {
+      const saved = localStorage.getItem(`jcowork_model_${userId}`);
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved);
+          if (parsed.provider && parsed.model) model = `${parsed.provider}:${parsed.model}`;
+        } catch {}
+      }
+    }
+    ws.send(JSON.stringify({ type: 'ui_event', event: evt, model }));
+  };
+
+  const replaySpeech = (speech: string) => {
+    const ok = broadcasterRef.current?.speak(speech);
+    if (!ok) {
+      setStatusMsg(t('broadcastUnavailable'));
+      window.setTimeout(() => setStatusMsg(''), 4000);
+    }
+  };
+
+  const toggleBroadcast = () => {
+    const next = !broadcastOn;
+    setBroadcastOn(next);
+    saveBroadcastPref(userId, next);
+    if (!next) broadcasterRef.current?.cancel();
   };
 
   // ── Voice call integration ──
@@ -924,21 +1081,39 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             </button>
           )}
         </div>
-        <button
-          onClick={clearHistory}
-          disabled={messages.length === 0}
-          style={{
-            padding: '4px 12px',
-            borderRadius: 6,
-            border: '1px solid #555',
-            background: 'transparent',
-            color: messages.length === 0 ? '#555' : '#e57373',
-            cursor: messages.length === 0 ? 'not-allowed' : 'pointer',
-            fontSize: 12,
-          }}
-        >
-          Clear
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            onClick={toggleBroadcast}
+            title={broadcastOn ? t('broadcastOnHint') : t('broadcastOffHint')}
+            style={{
+              padding: '4px 12px',
+              borderRadius: 6,
+              border: broadcastOn ? '1px solid rgba(34,211,238,0.5)' : '1px solid #555',
+              background: broadcastOn ? 'rgba(34,211,238,0.12)' : 'transparent',
+              color: broadcastOn ? '#22d3ee' : '#888',
+              cursor: 'pointer',
+              fontSize: 12,
+              fontWeight: 600,
+            }}
+          >
+            {broadcastOn ? '🔊' : '🔇'} {t('broadcastToggle')}
+          </button>
+          <button
+            onClick={clearHistory}
+            disabled={messages.length === 0}
+            style={{
+              padding: '4px 12px',
+              borderRadius: 6,
+              border: '1px solid #555',
+              background: 'transparent',
+              color: messages.length === 0 ? '#555' : '#e57373',
+              cursor: messages.length === 0 ? 'not-allowed' : 'pointer',
+              fontSize: 12,
+            }}
+          >
+            Clear
+          </button>
+        </div>
       </div>
 
       <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
@@ -978,7 +1153,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                 color: '#eee',
                 marginLeft: isUser ? 'auto' : 0,
                 marginRight: isUser ? 0 : 'auto',
-                maxWidth: isUser ? '75%' : '72%',
+                maxWidth: isUser ? '75%' : msg.content.includes('```a2ui') ? '88%' : '72%',
                 lineHeight: 1.6,
                 position: 'relative',
               }}
@@ -1022,7 +1197,14 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
                   </>
                 ) : (
                   <div className="markdown-body">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                    <AssistantBody
+                      content={msg.content}
+                      streaming={!!msg.streaming}
+                      createdAt={msg.timestamp}
+                      busy={streaming}
+                      onEvent={handleUiEvent}
+                      onReplay={replaySpeech}
+                    />
                   </div>
                 )}
               </div>
@@ -1669,6 +1851,13 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             setTimeout(() => setStatusMsg(''), 5000);
           }}
           onClose={closeVoice}
+          clientRefOut={voiceClientRef}
+          onUiAck={(ok, error) => {
+            if (!ok) {
+              setStatusMsg(error || 'UI event rejected');
+              setTimeout(() => setStatusMsg(''), 3000);
+            }
+          }}
         />
       )}
     </div>

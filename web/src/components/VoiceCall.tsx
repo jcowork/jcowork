@@ -8,7 +8,7 @@
 // persist exactly like typed ones. The mic stays live for the whole call
 // (full duplex); the mute button gates speaker playback only.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { useT } from '../i18n';
 import { VoiceClient, type VoiceState, type VoiceHistoryMessage } from '../utils/voiceClient';
 
@@ -36,11 +36,17 @@ interface VoiceCallProps {
   onError: (message: string) => void;
   /** Call ended (hang-up or disconnect) — Chat resyncs server history. */
   onClose: () => void;
+  /** Exposes the live client so Chat can route generative-UI events
+   *  through the call channel while it is open. */
+  clientRefOut?: MutableRefObject<VoiceClient | null>;
+  /** Generative-UI ack failures surface as a chat toast. */
+  onUiAck?: (ok: boolean, error?: string) => void;
 }
 
 export default function VoiceCall({
   token, conversationId, history, model,
   onUserMessage, onAssistantDelta, onAssistantEnd, onError, onClose,
+  clientRefOut, onUiAck,
 }: VoiceCallProps) {
   const t = useT();
   const [state, setState] = useState<VoiceState>('connecting');
@@ -52,6 +58,8 @@ export default function VoiceCall({
   onCloseRef.current = onClose;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const onUiAckRef = useRef(onUiAck);
+  onUiAckRef.current = onUiAck;
 
   useEffect(() => {
     let client: VoiceClient;
@@ -68,6 +76,7 @@ export default function VoiceCall({
         },
         onTextDelta: (content) => { if (current()) onAssistantDelta(content); },
         onTurnEnd: () => { if (current()) onAssistantEnd(); },
+        onUiAck: (ok, error) => { if (current()) onUiAckRef.current?.(ok, error); },
         onError: (message) => {
           if (!current()) return;
           onErrorRef.current(message);
@@ -78,6 +87,7 @@ export default function VoiceCall({
       },
     );
     clientRef.current = client;
+    if (clientRefOut) clientRefOut.current = client;
     // Register before claiming so a concurrent claim can yield us, then
     // take over: every other live call in this browser ends right now.
     const peer: VoicePeer = {
@@ -98,6 +108,7 @@ export default function VoiceCall({
     return () => {
       voicePeers.delete(peer);
       voiceBus?.removeEventListener('message', onBus);
+      if (clientRefOut?.current === client) clientRefOut.current = null;
       if (clientRef.current === client) clientRef.current = null;
       client.hangup();
     };

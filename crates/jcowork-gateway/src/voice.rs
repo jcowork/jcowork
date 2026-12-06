@@ -154,6 +154,84 @@ async fn spoken_summary(
     writer.write(&entry).await;
 }
 
+/// Ordered spoken source for one reply (路线二 in the full-duplex call):
+/// prose markdown goes through the colloquial rewrite, while each interface's
+/// `speech` script is read verbatim in reply order — the broadcast script is
+/// authoritative, never rewritten. The description JSON never reaches TTS on
+/// any path, including the rewrite-failure fallback.
+async fn spoken_plan(
+    provider: std::sync::Arc<dyn LlmProvider>,
+    detailed: String,
+    tx: mpsc::Sender<String>,
+    writer: std::sync::Arc<LogWriter>,
+    user_id: String,
+    conv: String,
+    epoch: Instant,
+    model: String,
+) {
+    let parts = crate::gen_ui::spoken_parts(&detailed);
+    if parts.len() == 1 && matches!(parts[0], crate::gen_ui::SpokenPart::Markdown(_)) {
+        // Plain reply: unchanged single-rewrite path.
+        return spoken_summary(provider, detailed, tx, writer, user_id, conv, epoch, model).await;
+    }
+    let mut sent = false;
+    for part in parts {
+        match part {
+            crate::gen_ui::SpokenPart::Speech(script) => {
+                writer
+                    .write(&build_voice_stage(
+                        &user_id,
+                        &conv,
+                        "ui_speech",
+                        epoch.elapsed().as_millis() as u64,
+                        serde_json::json!({"chars": script.chars().count()}),
+                    ))
+                    .await;
+                if tx.send(script).await.is_err() {
+                    return; // call hung up / barged in
+                }
+                sent = true;
+            }
+            crate::gen_ui::SpokenPart::Markdown(md) => {
+                // Pump the rewrite deltas in order; the rewrite's own
+                // fallback speaks this fence-free prose verbatim.
+                let (mtx, mut mrx) = mpsc::channel::<String>(64);
+                let join = tokio::spawn(spoken_summary(
+                    provider.clone(),
+                    md,
+                    mtx,
+                    writer.clone(),
+                    user_id.clone(),
+                    conv.clone(),
+                    epoch,
+                    model.clone(),
+                ));
+                while let Some(t) = mrx.recv().await {
+                    if tx.send(t).await.is_err() {
+                        join.abort();
+                        return;
+                    }
+                    sent = true;
+                }
+                let _ = join.await;
+            }
+        }
+    }
+    if !sent {
+        // Reply consisted only of invalid interface descriptions: the chat
+        // list shows the degraded card; nothing is audible.
+        writer
+            .write(&build_voice_stage(
+                &user_id,
+                &conv,
+                "spoken_fallback",
+                epoch.elapsed().as_millis() as u64,
+                serde_json::json!({"reason": "ui_only_invalid"}),
+            ))
+            .await;
+    }
+}
+
 /// Semantic-gate instruction: decide whether an ASR final is intentional,
 /// meaningful speech before it is allowed to start an agent turn.
 const GATE_SYSTEM_PROMPT: &str = "你是语音助手的输入把关器。用户对着麦克风说话，ASR 把音频转成文本。判断这句文本是否是用户有意说出、有意义的内容：完整的问题/请求/陈述，或对助手的简短指令（如“继续”“停”“好的”）都算有意义。麦克风杂音导致的识别幻觉、无意义语气词堆砌、无法理解的半截碎片判 NO。拿不准时判 YES。只输出 YES 或 NO，不要解释。";
@@ -438,6 +516,138 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
     // go straight to the local sidecar.
     let mut force_local_tts = false;
     let mut segmenter = SpeechSegmenter::new();
+    // Model of the turn currently running (session model, or a per-event
+    // override for generative-UI actions) — the spoken rewrite must use the
+    // same model as the turn it summarizes.
+    let mut turn_model = model.clone();
+
+    // Shared turn bootstrap: a voice utterance and a generative-UI action run
+    // the same detached background task (shared with the text chat), so the
+    // spoken rewrite, barge-in and history semantics stay identical.
+    macro_rules! spawn_turn {
+        ($content:expr, $provider:expr, $turn_model:expr) => {{
+            let content = $content;
+            let provider = $provider;
+            turn_model = $turn_model;
+            // A text-chat task may still be running for this
+            // conversation — voice input interrupts it.
+            if let Some(task) = state.session_manager.get_task(&conv) {
+                if task.is_running() {
+                    task.abort();
+                    task.emit(serde_json::json!({"type": "stopped"}).to_string());
+                } else if let Some(h) = task.take_final_history() {
+                    history = h;
+                }
+            }
+
+            // Reset the system prompt and append the utterance.
+            if !history.is_empty() {
+                history[0].content = system_prompt.clone();
+                // Live generative-UI state (control values + browsing
+                // context) — reference only, same block as the text chat.
+                let ui_block = state.session_manager.ui_state(&conv).lock().unwrap().prompt_block();
+                if let Some(block) = ui_block {
+                    history[0].content.push_str(&block);
+                }
+            }
+            history.push(jcowork_llm::provider::ChatMessage {
+                role: "user".to_string(),
+                content: content.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: None,
+            });
+
+            let mut tools = agent_loop::filter_tools_by_skill(
+                &state.tool_registry.all_schemas(), &enabled_skill_ids,
+            );
+            // Public-account tools need @mentions, which voice
+            // input does not carry.
+            tools.retain(|t| {
+                t.function.name != "public_doc_search"
+                    && t.function.name != "public_doc_content"
+            });
+
+            let workspace_root = format!("{}/{}/workspace", state.data_dir, user_id);
+            let _ = tokio::fs::create_dir_all(&workspace_root).await;
+            let tool_ctx = ToolContext {
+                user_id: user_id.clone(),
+                workspace_root,
+                source_root: None,
+                mentioned_public_users: Vec::new(),
+                model: Some(turn_model.clone()),
+            };
+            let active_reminders = state.cron_scheduler.list_reminders(&user_id).await;
+            let active_cron_jobs = state.cron_scheduler.list_cron_jobs(&user_id).await;
+            let pre_context = agent_loop::build_reminder_context_msg(
+                &active_reminders, &active_cron_jobs,
+            );
+
+            // Run the turn as a detached background task keyed by
+            // the conversation — shared with the text chat.
+            let task = RunningTask::new(content.clone());
+            state.session_manager.set_task(&conv, task.clone());
+            let (task_rx, _snapshot) = task.attach();
+            live_task_rx = Some(task_rx);
+            if let Some(j) = spoken_join.take() {
+                j.abort();
+            }
+            spoken_rx = None;
+            reply_text.clear();
+            segmenter = SpeechSegmenter::new();
+
+            let history_snapshot = history.clone();
+            let user_id_task = user_id.clone();
+            let model_task = turn_model.clone();
+            let task_for_spawn = task.clone();
+            let tool_registry_task = state.tool_registry.clone();
+            let log_writer_task = state.log_writer.clone();
+
+            let join = tokio::spawn(async move {
+                struct RunGuard(std::sync::Arc<RunningTask>);
+                impl Drop for RunGuard {
+                    fn drop(&mut self) {
+                        self.0.set_finished();
+                    }
+                }
+                let _guard = RunGuard(task_for_spawn.clone());
+
+                let mut sink = TaskSink { task: task_for_spawn.clone() };
+                let mut task_history = history_snapshot;
+
+                let result = agent_loop::run_turn(AgentTurnOptions {
+                    history: &mut task_history,
+                    tools: &tools,
+                    provider,
+                    tool_registry: tool_registry_task,
+                    tool_ctx: &tool_ctx,
+                    pre_context: pre_context.as_ref(),
+                    max_turns: 30,
+                    llm_timeout_secs: 60,
+                    stream_timeout_secs: 120,
+                    tool_timeout_secs: 30,
+                    output: &mut sink,
+                    user_id: &user_id_task,
+                    model: &model_task,
+                    log_writer: Some(log_writer_task),
+                }).await;
+
+                if !result.completed {
+                    task_for_spawn.emit(
+                        serde_json::json!({"type": "text_delta", "content": "我已完成处理，但没有生成最终回答，请再问我一次。"})
+                            .to_string(),
+                    );
+                    task_for_spawn.emit(
+                        serde_json::json!({"type": "done", "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+                            .to_string(),
+                    );
+                }
+                task_for_spawn.set_final_history(task_history);
+            });
+            task.set_abort_handle(join.abort_handle());
+        }};
+    }
 
     loop {
         tokio::select! {
@@ -447,8 +657,110 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
                     Some(Ok(Message::Binary(buf))) => asr.append_audio(&buf),
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if v["type"].as_str() == Some("stop") {
-                                break;
+                            match v["type"].as_str().unwrap_or("") {
+                                "stop" => break,
+                                "ui_event" => {
+                                    // Generative-UI interaction during the call:
+                                    // same three-kind contract as the chat WS.
+                                    let ack = |ok: bool, error: Option<String>| {
+                                        serde_json::json!({"type": "ui_event_ack", "ok": ok, "error": error})
+                                    };
+                                    let ev: crate::gen_ui::UiEvent =
+                                        match serde_json::from_value(v["event"].clone()) {
+                                            Ok(e) => e,
+                                            Err(_) => {
+                                                send_ev(&mut ws_sender, ack(false, Some("event 缺失或非法".into()))).await;
+                                                continue;
+                                            }
+                                        };
+                                    let ui = state.session_manager.ui_state(&conv);
+                                    match ev.kind.as_str() {
+                                        "value" | "context" => {
+                                            let result = {
+                                                let mut s = ui.lock().unwrap();
+                                                if ev.kind == "value" { s.apply_value(&ev) } else { s.apply_context(&ev) }
+                                            };
+                                            let msg = match result {
+                                                Ok(()) => ack(true, None),
+                                                Err(e) => ack(false, Some(e)),
+                                            };
+                                            send_ev(&mut ws_sender, msg).await;
+                                            continue;
+                                        }
+                                        "action" => {
+                                            if let Err(e) = crate::gen_ui::UiState::validate_action(&ev) {
+                                                send_ev(&mut ws_sender, ack(false, Some(e))).await;
+                                                continue;
+                                            }
+                                            // Busy: reject WITHOUT consuming the
+                                            // idempotency key so the tap stays retryable.
+                                            if state.session_manager.get_task(&conv).map(|t| t.is_running()).unwrap_or(false) {
+                                                send_ev(&mut ws_sender, ack(false, Some("当前对话已有任务正在运行，请等待完成后再试".into()))).await;
+                                                continue;
+                                            }
+                                            // Per-event model override — same contract
+                                            // as the chat WS; falls back to the call's
+                                            // session model. Resolve BEFORE dedup and
+                                            // before cutting playback: a tap that cannot
+                                            // run must ack false once, stay retryable
+                                            // (key unconsumed), not silence the call nor
+                                            // leave an orphan ui_turn bubble.
+                                            let ev_model = v["model"].as_str()
+                                                .filter(|m| !m.is_empty())
+                                                .unwrap_or(&model)
+                                                .to_string();
+                                            let provider = {
+                                                let router = state.llm_router.read().unwrap();
+                                                router.get_provider(&ev_model)
+                                            };
+                                            let provider = match provider {
+                                                Ok(p) => p,
+                                                Err(e) => {
+                                                    send_ev(&mut ws_sender, ack(false, Some(e.to_string()))).await;
+                                                    continue;
+                                                }
+                                            };
+                                            let duplicate = {
+                                                let mut s = ui.lock().unwrap();
+                                                let dup = s.seen_request(&ev.request_id);
+                                                if !dup {
+                                                    s.apply_action(&ev);
+                                                }
+                                                dup
+                                            };
+                                            send_ev(&mut ws_sender, ack(true, None)).await;
+                                            if duplicate {
+                                                // Idempotent replay — no new turn.
+                                                continue;
+                                            }
+                                            // A tap is an explicit interruption: cut
+                                            // playback like a confirmed barge-in, then
+                                            // run the turn on THIS channel so the answer
+                                            // is spoken through the call TTS.
+                                            tts = None;
+                                            tts_rx = None;
+                                            if let Some(j) = spoken_join.take() {
+                                                j.abort();
+                                            }
+                                            send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                                            turn_seq += 1;
+                                            turn_epoch = Some(Instant::now());
+                                            first_text_logged = false;
+                                            log_stage(&state, &user_id, &conv, call_epoch, "ui_action", serde_json::json!({
+                                                "seq": turn_seq, "ui": ev.ui_id, "action": ev.action_id,
+                                            }));
+                                            send_ev(&mut ws_sender, serde_json::json!({
+                                                "type": "ui_turn", "text": ev.content,
+                                            })).await;
+                                            spawn_turn!(ev.content.clone(), provider, ev_model);
+                                        }
+                                        other => {
+                                            send_ev(&mut ws_sender, ack(false, Some(format!("未知事件类型 {}", other)))).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -601,115 +913,7 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
 
                         // A text-chat task may still be running for this
                         // conversation — voice input interrupts it.
-                        if let Some(task) = state.session_manager.get_task(&conv) {
-                            if task.is_running() {
-                                task.abort();
-                                task.emit(serde_json::json!({"type": "stopped"}).to_string());
-                            } else if let Some(h) = task.take_final_history() {
-                                history = h;
-                            }
-                        }
-
-                        // Reset the system prompt and append the utterance.
-                        if !history.is_empty() {
-                            history[0].content = system_prompt.clone();
-                        }
-                        history.push(jcowork_llm::provider::ChatMessage {
-                            role: "user".to_string(),
-                            content: transcript.clone(),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                            images: None,
-                        });
-
-                        let mut tools = agent_loop::filter_tools_by_skill(
-                            &state.tool_registry.all_schemas(), &enabled_skill_ids,
-                        );
-                        // Public-account tools need @mentions, which voice
-                        // input does not carry.
-                        tools.retain(|t| {
-                            t.function.name != "public_doc_search"
-                                && t.function.name != "public_doc_content"
-                        });
-
-                        let workspace_root = format!("{}/{}/workspace", state.data_dir, user_id);
-                        let _ = tokio::fs::create_dir_all(&workspace_root).await;
-                        let tool_ctx = ToolContext {
-                            user_id: user_id.clone(),
-                            workspace_root,
-                            source_root: None,
-                            mentioned_public_users: Vec::new(),
-                            model: Some(model.clone()),
-                        };
-                        let active_reminders = state.cron_scheduler.list_reminders(&user_id).await;
-                        let active_cron_jobs = state.cron_scheduler.list_cron_jobs(&user_id).await;
-                        let pre_context = agent_loop::build_reminder_context_msg(
-                            &active_reminders, &active_cron_jobs,
-                        );
-
-                        // Run the turn as a detached background task keyed by
-                        // the conversation — shared with the text chat.
-                        let task = RunningTask::new(transcript.clone());
-                        state.session_manager.set_task(&conv, task.clone());
-                        let (task_rx, _snapshot) = task.attach();
-                        live_task_rx = Some(task_rx);
-                        if let Some(j) = spoken_join.take() {
-                            j.abort();
-                        }
-                        spoken_rx = None;
-                        reply_text.clear();
-                        segmenter = SpeechSegmenter::new();
-
-                        let history_snapshot = history.clone();
-                        let user_id_task = user_id.clone();
-                        let model_task = model.clone();
-                        let task_for_spawn = task.clone();
-                        let tool_registry_task = state.tool_registry.clone();
-                        let log_writer_task = state.log_writer.clone();
-
-                        let join = tokio::spawn(async move {
-                            struct RunGuard(std::sync::Arc<RunningTask>);
-                            impl Drop for RunGuard {
-                                fn drop(&mut self) {
-                                    self.0.set_finished();
-                                }
-                            }
-                            let _guard = RunGuard(task_for_spawn.clone());
-
-                            let mut sink = TaskSink { task: task_for_spawn.clone() };
-                            let mut task_history = history_snapshot;
-
-                            let result = agent_loop::run_turn(AgentTurnOptions {
-                                history: &mut task_history,
-                                tools: &tools,
-                                provider,
-                                tool_registry: tool_registry_task,
-                                tool_ctx: &tool_ctx,
-                                pre_context: pre_context.as_ref(),
-                                max_turns: 30,
-                                llm_timeout_secs: 60,
-                                stream_timeout_secs: 120,
-                                tool_timeout_secs: 30,
-                                output: &mut sink,
-                                user_id: &user_id_task,
-                                model: &model_task,
-                                log_writer: Some(log_writer_task),
-                            }).await;
-
-                            if !result.completed {
-                                task_for_spawn.emit(
-                                    serde_json::json!({"type": "text_delta", "content": "我已完成处理，但没有生成最终回答，请再问我一次。"})
-                                        .to_string(),
-                                );
-                                task_for_spawn.emit(
-                                    serde_json::json!({"type": "done", "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
-                                        .to_string(),
-                                );
-                            }
-                            task_for_spawn.set_final_history(task_history);
-                        });
-                        task.set_abort_handle(join.abort_handle());
+                        spawn_turn!(transcript.clone(), provider.clone(), model.clone());
                     }
                     Some(AsrEvent::Error(e)) => {
                         // A cloud ASR failure mid-call: try the local sidecar
@@ -921,7 +1125,7 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
                             }));
                             let provider = {
                                 let router = state.llm_router.read().unwrap();
-                                router.get_provider(&model)
+                                router.get_provider(&turn_model)
                             };
                             match provider {
                                 Ok(p) => {
@@ -930,19 +1134,23 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
                                     let writer = state.log_writer.clone();
                                     let uid = user_id.clone();
                                     let cv = conv.clone();
-                                    let mdl = model.clone();
-                                    spoken_join = Some(tokio::spawn(spoken_summary(
+                                    let mdl = turn_model.clone();
+                                    spoken_join = Some(tokio::spawn(spoken_plan(
                                         p, detailed, tx, writer, uid, cv, call_epoch, mdl,
                                     )));
                                 }
                                 Err(e) => {
-                                    // No provider: speak the detailed reply verbatim.
+                                    // No provider: speak the interface-free
+                                    // source verbatim (prose + speech scripts).
                                     log_stage(&state, &user_id, &conv, call_epoch, "spoken_fallback", serde_json::json!({
                                         "reason": e.to_string(),
                                     }));
-                                    let (tx, rx) = mpsc::channel::<String>(8);
-                                    spoken_rx = Some(rx);
-                                    let _ = tx.try_send(detailed);
+                                    let fallback = crate::gen_ui::spoken_fallback(&detailed);
+                                    if !fallback.trim().is_empty() {
+                                        let (tx, rx) = mpsc::channel::<String>(8);
+                                        spoken_rx = Some(rx);
+                                        let _ = tx.try_send(fallback);
+                                    }
                                 }
                             }
                         }
@@ -1088,6 +1296,61 @@ mod tests {
     async fn empty_rewrite_falls_back_to_verbatim_detail() {
         let got = collect_spoken("detailed reply", std::sync::Arc::new(EmptyProvider)).await;
         assert_eq!(got, "detailed reply");
+    }
+
+    async fn collect_plan(detailed: &str, provider: std::sync::Arc<dyn LlmProvider>) -> String {
+        let (tx, mut rx) = mpsc::channel(64);
+        let writer = std::sync::Arc::new(LogWriter::new_disabled());
+        tokio::spawn(spoken_plan(
+            provider,
+            detailed.to_string(),
+            tx,
+            writer,
+            "u1".to_string(),
+            "c1".to_string(),
+            Instant::now(),
+            "mock:m".to_string(),
+        ));
+        let mut got = String::new();
+        while let Some(t) = rx.recv().await {
+            got.push_str(&t);
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn plan_reads_speech_verbatim_between_rewrites() {
+        let detailed = "intro prose\n```a2ui\n{\"speech\":\"温度26度，eco已开启。\",\"root\":{}}\n```\ntail prose";
+        let got = collect_plan(detailed, std::sync::Arc::new(MockLlmProvider::new())).await;
+        // Markdown parts rewritten (mock marker), speech verbatim, in order.
+        assert_eq!(
+            got,
+            "Mock response for testing.温度26度，eco已开启。Mock response for testing."
+        );
+        assert!(!got.contains("```"));
+        assert!(!got.contains("root"));
+    }
+
+    #[tokio::test]
+    async fn plan_fallback_never_speaks_json() {
+        let detailed = "prose\n```a2ui\n{\"speech\":\"播报稿\",\"root\":{}}\n```";
+        let got = collect_plan(detailed, std::sync::Arc::new(FailingProvider)).await;
+        assert!(got.contains("prose"));
+        assert!(got.contains("播报稿"));
+        assert!(!got.contains("```"));
+        assert!(!got.contains("root"));
+    }
+
+    #[tokio::test]
+    async fn plan_invalid_ui_only_reply_is_silent() {
+        let got = collect_plan("```a2ui\n{bad json}\n```", std::sync::Arc::new(MockLlmProvider::new())).await;
+        assert_eq!(got, "");
+    }
+
+    #[tokio::test]
+    async fn plan_plain_reply_keeps_single_rewrite() {
+        let got = collect_plan("plain detailed reply", std::sync::Arc::new(MockLlmProvider::new())).await;
+        assert_eq!(got, "Mock response for testing.");
     }
 
     /// Always answers NO — used to prove the gate rejects on an explicit verdict.
