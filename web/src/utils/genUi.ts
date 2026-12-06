@@ -186,9 +186,12 @@ function arr(v: unknown, min: number, max: number): v is unknown[] {
   return Array.isArray(v) && v.length >= min && v.length <= max;
 }
 
-/// Deep size/depth guard for prop payloads (no unbounded trees).
+/// Deep size/depth guard for prop payloads (no unbounded trees). The deepest
+/// legitimate registry path is option-list.props.options[].action.payload.k.v
+/// (depth 6); fields[].label sits at depth 5. Size stays bounded by the array/
+/// key/string caps below plus each component's own counts and payload bytes.
 function propShapeOk(v: unknown, depth = 0): boolean {
-  if (depth > 4) return false;
+  if (depth > 6) return false;
   if (typeof v === 'string') return v.length <= LIMITS.maxString;
   if (typeof v === 'number') return Number.isFinite(v);
   if (typeof v === 'boolean' || v === null || v === undefined) return true;
