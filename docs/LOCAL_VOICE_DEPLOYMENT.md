@@ -191,8 +191,8 @@ sherpa-onnx 用 endpoint 规则产出 final，partial 取当前解码结果。
 
 - 方案 A：CosyVoice2 零样本克隆——录 3–10s 参考音频（或选用开源参考音色），
   `local_voice` 存参考音频路径/预置音色名；支持语速参数。可在 Settings 上传参考音频。
-- 方案 B：播报风格定格为单一 persona——Apple Silicon 固定 Qwen3-TTS Vivian（明亮少女音色）
-  + 幽默俏皮风格 instruct（`VOICE_LITE_TTS_INSTRUCT` 可改），忽略 gateway 的 `local_voice` sid，
+- 方案 B：播报风格定格为单一 persona——Apple Silicon 固定 Qwen3-TTS Uncle_Fu（低沉醇厚成熟男声）
+  + 新闻联播播音风格 instruct（`VOICE_LITE_TTS_INSTRUCT` 可改），忽略 gateway 的 `local_voice` sid，
   保证整通电话音色/风格一致；`VOICE_LITE_TTS_VOICE` 可换固定音色。Qwen3-TTS 缺失时回退
   Kokoro zf_001（同样单一音色）；其他平台 vits-melo-tts-zh_en 固定 sid 0；无需克隆。
 - 许可注意：克隆他人音色需取得授权；参考音频仅存本机 `JCWORK_DATA_DIR`，不出内网。
@@ -361,7 +361,7 @@ FluidInference 转换，Apache-2.0），melo 保留为非 Apple 平台/加载失
 24kHz 输出，预置说话人 Vivian/Serena/Uncle_Fu/Dylan（中文）等，无需克隆。
 
 **接入**：`app.py` 新增 `_load_qwen3_tts()` 为主 TTS，加载失败回退 Kokoro，再回退 melo；
-`VOICE_LITE_TTS=qwen3|kokoro|melo`（默认 auto=优先 qwen3）；音色策略见 §9.5（单一少女音色定格）。
+`VOICE_LITE_TTS=qwen3|kokoro|melo`（默认 auto=优先 qwen3）；音色策略见 §9.5/§9.8（单一 persona 定格，现为新闻联播播音风）。
 响度归一、24k 重采样、40ms 分帧为所有后端共用。
 
 **下载坑（已修复）**：huggingface.co 不可达、hf-mirror 大文件限速（~360KB/s），改用 ModelScope CN CDN
@@ -383,7 +383,7 @@ FluidInference 转换，Apache-2.0），melo 保留为非 Apple 平台/加载失
 mlx-audio==0.6.8 已含 `qwen3_tts`。模型目录 `Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit`（~3GB：
 model 2.39GB + speech_tokenizer 682MB），setup 脚本 Apple Silicon 自动下载。
 
-### 9.5 播报风格定格：单一少女音色 + 幽默风格（2026-11-26）
+### 9.5 播报风格定格：单一少女音色 + 幽默风格（2026-11-26，已被 §9.8 取代）
 
 **问题**：初版 sid 按序映射 Vivian/Serena/Uncle_Fu/Dylan 四个说话人（含大叔/方言男声），
 切换 sid 音色跳变；默认采样 temperature=0.9 句间韵律漂移大，风格不一致。
@@ -490,6 +490,31 @@ final 通过全部门禁之后。
 | A4 网关单测 | 门禁四分支（高/低分、未注册、spk 缺失）+ 损坏存储 fail-open + 阈值边界 + 平均归一化，6/6 |
 | 注册 API 集成测试 | 401/400 校验、3 样本注册落盘、真人放行/陌生人 `asr_ignored`/无 spk 放行、DELETE 幂等、模型未加载 503 |
 | 全量回归 | jcowork-gateway 139 lib + 62 integration 全绿；jcowork-voice 21/21；`tsc --noEmit` 无错 |
+
+---
+
+### 9.8 播报风格改为新闻联播播音风（2026-12-06）
+
+**需求**：用户要求 TTS 播报改为标准新闻联播语气风格，取代 §9.5 的幽默少女 persona。
+
+**方案**（app.py，仅 sidecar，无需重编网关/App）：
+- 固定音色 Vivian → **Uncle_Fu**（官方描述“音色低沉醇厚的成熟男声”，最贴近新闻联播男主播）；
+  仍忽略 gateway sid，Kokoro/melo 兜底不变；`VOICE_LITE_TTS_VOICE` 可换（如 Serena 女声）。
+- instruct：“新闻联播播音员风格，普通话标准，庄重沉稳，字正腔圆，节奏平稳。”；
+  `VOICE_LITE_TTS_INSTRUCT` 可覆盖。**instruct 必须精简**：逐句预填充，66 字长版实测首包
+  5.1s，26–31 字短版 3.0s（+2s 延迟）；temperature 0.6 与空音频重试护栏沿用。
+
+**验证**（/tts + /asr WS 实测）：
+
+| 指标 | 结果 |
+|---|---|
+| 音色注册 | sid=0/3 中位 F0 220/218Hz，同处男声区（旧 Vivian 少女音 ~260Hz，旧 Uncle_Fu 对照 ~125Hz；播音风提亮属正常韵律） |
+| ASR 回环 | 同一 PCM 灌 3 次：2 次逐字精确、1 次仅丢句首“各位”（探针无前置静音的 VAD 起始伪影）；多次合成偶发 1 次采样波动（重复/丢词），与旧 persona 的低概率失手同类，重试护栏在位 |
+| TTFA | 长句（31 字）~3.8s；短句更快；与旧 persona 基线相当（机器负载影响绝对值） |
+| 响度 | 归一后 RMS 0.066，逐句稳定 |
+
+注意：本改动只改**音色与语气**；播报文稿仍由网关口语化改写器/a2ui speech 生成，
+如需连文稿也改成新闻播报体（“本台消息…”）需另改 voice.rs 改写提示词与技能 speech 指引。
 
 ---
 

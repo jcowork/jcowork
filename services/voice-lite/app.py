@@ -28,7 +28,7 @@ Environment:
     VOICE_LITE_ASR         ("qwen" | "sherpa"; default auto: qwen when available)
     VOICE_LITE_TTS         ("qwen3" | "kokoro" | "melo"; default auto: qwen3 when available)
     VOICE_LITE_TTS_VOICE   (voice pin; default: one fixed voice per backend for consistency)
-    VOICE_LITE_TTS_INSTRUCT (Qwen3-TTS style instruction; default: humorous young-girl tone)
+    VOICE_LITE_TTS_INSTRUCT (Qwen3-TTS style instruction; default: CCTV news-anchor broadcast tone)
     VOICE_LITE_AEC         ("on" | "off"; default on: server-side echo cancellation)
 """
 
@@ -76,12 +76,15 @@ ASR_PREF = os.environ.get("VOICE_LITE_ASR", "auto").lower()
 TTS_PREF = os.environ.get("VOICE_LITE_TTS", "auto").lower()
 TTS_VOICE_PIN = os.environ.get("VOICE_LITE_TTS_VOICE", "").strip()
 # Broadcast style is pinned to ONE voice: the gateway speaker id is ignored so
-# every sentence sounds like the same person. Vivian is the bright young female
-# preset; the instruct keeps her humorous/playful across sentences.
-QWEN3_VOICE = TTS_VOICE_PIN or "Vivian"
+# every sentence sounds like the same person. Uncle_Fu is the low, mellow mature
+# male preset — closest to a CCTV news anchor; the instruct keeps the delivery
+# solemn and authoritative (新闻联播播音风) across sentences.
+QWEN3_VOICE = TTS_VOICE_PIN or "Uncle_Fu"
 QWEN3_INSTRUCT = os.environ.get(
     "VOICE_LITE_TTS_INSTRUCT",
-    "用幽默俏皮的少女语气说话，语调活泼自然，带一点机智的调侃感，节奏轻快。",
+    # Keep it short: instruct tokens are prefilled per sentence — the 66-char
+    # version cost ~2s extra TTFA vs this one (measured 5.1s -> 3.0s).
+    "新闻联播播音员风格，普通话标准，庄重沉稳，字正腔圆，节奏平稳。",
 )
 # Lower than the model default 0.9: less prosody drift between sentences.
 QWEN3_TEMPERATURE = 0.6
