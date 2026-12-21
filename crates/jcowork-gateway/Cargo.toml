@@ -17,6 +17,7 @@ jcowork-feishu = { workspace = true }
 jcowork-sms = { workspace = true }
 jcowork-mail = { workspace = true }
 jcowork-voice = { workspace = true }
+jcowork-daemon = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 tower = { workspace = true }

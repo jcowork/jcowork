@@ -1,6 +1,7 @@
 //! Jcowork Storage - Database and file storage layer.
 
 pub mod app_settings;
+pub mod background_tasks;
 pub mod database;
 pub mod doc_chunker;
 pub mod cron_store;
@@ -19,6 +20,7 @@ pub mod workspace_index;
 
 pub use database::Database;
 pub use app_settings::AppSettingsStore;
+pub use background_tasks::{BackgroundTaskRow, BackgroundTaskStore};
 pub use cron_store::CronJobStore;
 pub use doc_chunker::{DocChunk, chunk_markdown};
 pub use embedding_client::{EmbeddingClient, cosine_similarity, embedding_to_bytes, bytes_to_embedding};

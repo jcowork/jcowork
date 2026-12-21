@@ -50,6 +50,8 @@ pub struct WsInput {
     pub images: Option<Vec<ImageAttachment>>,
     /// Generative-UI interaction payload (`type: "ui_event"`).
     pub event: Option<crate::gen_ui::UiEvent>,
+    /// Background task id (`type: "task_cancel"`).
+    pub task_id: Option<String>,
 }
 
 /// An image attached to a chat message (data = data URL, e.g. "data:image/png;base64,...").
@@ -304,6 +306,7 @@ pub async fn ws_handler(
     skill_manager: Arc<SkillManager>,
     user_store: Arc<UserStore>,
     data_dir: String,
+    daemon: Arc<jcowork_daemon::Daemon>,
 ) {
     let (mut ws_sender, mut ws_receiver) = ws.split();
 
@@ -356,6 +359,11 @@ pub async fn ws_handler(
     // `None` while no task is attached to this connection.
     let mut live_task_rx: Option<tokio::sync::broadcast::Receiver<String>> = None;
 
+    // Daemon background-task events for this conversation (task cards).
+    let mut daemon_rx = daemon.subscribe(&conv);
+    // Finished task results queued for injection into the next user turn.
+    let mut pending_task_results: Vec<String> = Vec::new();
+
     loop {
         tokio::select! {
             // ── Live events from the background agent task ──
@@ -383,6 +391,31 @@ pub async fn ws_handler(
                         break;
                     }
                     let _ = ws_sender.send(Message::Text(ev.into())).await;
+                }
+            }
+            // ── Daemon background-task events (task cards + result notices) ──
+            dev = async {
+                match daemon_rx.recv().await {
+                    Ok(ev) => Some(ev),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<Option<jcowork_daemon::DaemonEvent>>().await
+                    }
+                }
+            } => {
+                if let Some(ev) = dev {
+                    if ev.user_id() == user_id {
+                        if let jcowork_daemon::DaemonEvent::TaskResult { snapshot, .. } = &ev {
+                            let notice = jcowork_daemon::format_task_result_message(snapshot);
+                            pending_task_results.push(notice);
+                            if pending_task_results.len() > 8 {
+                                pending_task_results.remove(0);
+                            }
+                        }
+                        let _ = ws_sender
+                            .send(Message::Text(ev.to_json().to_string().into()))
+                            .await;
+                    }
                 }
             }
             // ── Incoming WebSocket messages from client ──
@@ -425,6 +458,39 @@ pub async fn ws_handler(
                             continue;
                         }
 
+                        // Background task listing / cancellation from the UI.
+                        if input.msg_type.as_deref() == Some("task_list") {
+                            let tasks = daemon.list_tasks(&user_id, &conv, 20).await;
+                            let _ = ws_sender.send(Message::Text(
+                                serde_json::json!({"type": "task_list", "tasks": tasks})
+                                    .to_string().into(),
+                            )).await;
+                            continue;
+                        }
+                        if input.msg_type.as_deref() == Some("task_cancel") {
+                            let task_id = input.task_id.clone().unwrap_or_default();
+                            let task_id = task_id.trim().to_string();
+                            let payload = if task_id.is_empty() {
+                                serde_json::json!({
+                                    "type": "task_cancel_ack", "ok": false,
+                                    "task_id": "", "error": "task_id 缺失",
+                                })
+                            } else {
+                                match daemon.cancel_task(&user_id, &conv, &task_id).await {
+                                    Ok(snap) => serde_json::json!({
+                                        "type": "task_cancel_ack", "ok": true,
+                                        "task_id": snap.id, "status": snap.status, "task": snap,
+                                    }),
+                                    Err(e) => serde_json::json!({
+                                        "type": "task_cancel_ack", "ok": false,
+                                        "task_id": task_id, "error": e.to_string(),
+                                    }),
+                                }
+                            };
+                            let _ = ws_sender.send(Message::Text(payload.to_string().into())).await;
+                            continue;
+                        }
+
                         // Handle history restore: replace connection history with
                         // the client's persisted conversation (keep system prompt)
                         if input.msg_type.as_deref() == Some("load_history") {
@@ -441,9 +507,12 @@ pub async fn ws_handler(
                                     if m.content.trim().is_empty() {
                                         continue;
                                     }
-                                    if m.role == "assistant" && m.kind.as_deref() == Some("image_html") {
-                                        // Converted-HTML delivery message restored from the
-                                        // client's persisted history.
+                                    if m.role == "assistant"
+                                        && matches!(m.kind.as_deref(), Some("image_html") | Some("task_result"))
+                                    {
+                                        // Non-answer assistant notices restored from the
+                                        // client's persisted history (converted HTML
+                                        // delivery, background task results).
                                         delivered_html_messages.push(m.content.clone());
                                     }
                                     history.push(jcowork_llm::provider::ChatMessage {
@@ -457,6 +526,13 @@ pub async fn ws_handler(
                                 }
                             }
                             tracing::info!(user_id = %user_id, history_len = history.len(), "Conversation history restored");
+
+                            // Rehydrate background task cards for this conversation.
+                            let tasks = daemon.list_tasks(&user_id, &conv, 20).await;
+                            let _ = ws_sender.send(Message::Text(
+                                serde_json::json!({"type": "task_list", "tasks": tasks})
+                                    .to_string().into(),
+                            )).await;
 
                             // ── Re-attach to a background task for this conversation ──
                             // If the task that started with the client's last user
@@ -874,6 +950,20 @@ pub async fn ws_handler(
                         } else {
                             user_content
                         };
+                        // Background task results that finished since the previous
+                        // user turn are injected as assistant notices so the direct
+                        // agent keeps full context.
+                        let injected_notices = pending_task_results.len();
+                        for notice in pending_task_results.drain(..) {
+                            history.push(jcowork_llm::provider::ChatMessage {
+                                role: "assistant".to_string(),
+                                content: notice,
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: Some(String::new()),
+                                images: None,
+                            });
+                        }
                         history.push(jcowork_llm::provider::ChatMessage {
                             role: "user".to_string(),
                             content: user_content.clone(),
@@ -920,9 +1010,10 @@ pub async fn ws_handler(
                                         .to_string().into(),
                                 )).await;
                                 // Roll back everything this message added: the HTML
-                                // delivery messages (if any) and the user message.
+                                // delivery messages (if any), the user message and
+                                // the injected task-result notices.
                                 let added = delivered_html_messages.len() - html_msgs_base;
-                                for _ in 0..=added {
+                                for _ in 0..=added + injected_notices {
                                     history.pop();
                                 }
                                 continue;

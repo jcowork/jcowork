@@ -13,6 +13,8 @@ import {
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
 import VoiceCall from './VoiceCall';
+import BackgroundTasks from './BackgroundTasks';
+import { formatTaskResultMessage, type BackgroundTask } from '../utils/tasks';
 import { MicButton, DictationChip } from './MicButton';
 import { useDictation } from '../utils/useDictation';
 import type { VoiceClient } from '../utils/voiceClient';
@@ -229,6 +231,8 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
   const [streaming, setStreaming] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [alarmActive, setAlarmActive] = useState(false);
+  // Background tasks delegated to the daemon for this conversation.
+  const [tasks, setTasks] = useState<BackgroundTask[]>([]);
   // History collapsing: by default only the most recent messages are shown;
   // earlier ones sit behind a clickable expand toggle.
   const [showFullHistory, setShowFullHistory] = useState(false);
@@ -320,9 +324,83 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
     setUrlInput('');
     setShowFullHistory(false);
     setVoiceOpen(false);
+    setTasks([]);
     broadcasterRef.current?.cancel();
     lastSpokenRef.current = '';
   }
+
+  // ── Background task protocol (daemon) ──
+  // Text WS and voice WS both forward task events; upserts are idempotent
+  // and the persisted task_result message is deduped by task id.
+  const upsertTask = useCallback((incoming: BackgroundTask) => {
+    if (!incoming?.id) return;
+    setTasks((prev) => {
+      const idx = prev.findIndex((t) => t.id === incoming.id);
+      const next = idx >= 0
+        ? prev.map((t, i) => (i === idx ? { ...t, ...incoming } : t))
+        : [...prev, incoming];
+      next.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+      return next;
+    });
+  }, []);
+
+  const applyTaskEvent = useCallback((data: Record<string, unknown>) => {
+    const type = typeof data?.type === 'string' ? data.type : '';
+    switch (type) {
+      case 'task_list': {
+        const list = Array.isArray(data.tasks) ? (data.tasks as BackgroundTask[]) : [];
+        setTasks([...list].sort((a, b) =>
+          a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0
+        ));
+        break;
+      }
+      case 'task_update':
+        upsertTask(data as unknown as BackgroundTask);
+        break;
+      case 'task_result': {
+        const task = data as unknown as BackgroundTask;
+        upsertTask(task);
+        if (!task.id) break;
+        // Persist the spoken announcement (plus full result) as an assistant
+        // notice; one message per task, even if both WS channels report it.
+        const content = formatTaskResultMessage(task);
+        setMessages((prev) => {
+          if (prev.some((m) => m.kind === 'task_result' && m.taskId === task.id)) return prev;
+          return [
+            ...prev,
+            {
+              role: 'assistant',
+              content,
+              timestamp: Date.now(),
+              kind: 'task_result',
+              taskId: task.id,
+            } as Message,
+          ];
+        });
+        break;
+      }
+      case 'task_cancel_ack': {
+        if (data.ok && data.task) {
+          upsertTask(data.task as BackgroundTask);
+        }
+        if (!data.ok) {
+          setStatusMsg(String(data.error || '取消任务失败'));
+          window.setTimeout(() => setStatusMsg(''), 3000);
+        }
+        break;
+      }
+    }
+  }, [upsertTask]);
+
+  const cancelTask = useCallback((taskId: string) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setStatusMsg('连接已断开，无法取消任务');
+      window.setTimeout(() => setStatusMsg(''), 3000);
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'task_cancel', task_id: taskId }));
+  }, []);
 
   const connect = useCallback(() => {
     let wsUrl: string;
@@ -346,6 +424,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
       if (hist.length > 0) {
         ws.send(JSON.stringify({ type: 'load_history', history: hist }));
       }
+      // Rehydrate background task cards (the server also pushes task_list
+      // after load_history; duplicate lists are idempotent).
+      ws.send(JSON.stringify({ type: 'task_list' }));
     };
     ws.onclose = () => {
       // Only the ACTIVE socket drives connection state and reconnects.
@@ -459,7 +540,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
         setMessages((prev) => {
           const lastUser = prev.map((m) => m.role).lastIndexOf('user');
           if (lastUser < 0) return prev;
-          const kept = prev.slice(lastUser + 1).filter((m) => m.kind === 'image_html');
+          const kept = prev.slice(lastUser + 1).filter(
+            (m) => m.kind === 'image_html' || m.kind === 'task_result'
+          );
           return [...prev.slice(0, lastUser + 1), ...kept];
         });
       } else if (data.type === 'reminder') {
@@ -490,11 +573,18 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
       } else if (data.type === 'status') {
         // Show transient status message (CoT steps)
         setStatusMsg(data.message || '');
+      } else if (
+        data.type === 'task_list'
+        || data.type === 'task_update'
+        || data.type === 'task_result'
+        || data.type === 'task_cancel_ack'
+      ) {
+        applyTaskEvent(data);
       }
     };
 
     wsRef.current = ws;
-  }, [userId, token, conversationId]);
+  }, [userId, token, conversationId, applyTaskEvent]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1260,6 +1350,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
         </div>
       </div>
 
+      {/* Daemon background tasks: live progress, cancel, full result */}
+      <BackgroundTasks tasks={tasks} onCancel={cancelTask} />
+
       {/* CoT Status Bar - shows current processing step */}
       {statusMsg && (
         <div style={{
@@ -1287,7 +1380,43 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
         </div>
       )}
 
-      <div style={{ padding: 16, borderTop: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.5)' }}>
+      <div style={{ padding: voiceOpen ? '12px 16px' : 16, borderTop: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.5)' }}>
+        {voiceOpen ? (
+          <VoiceCall
+            token={token}
+            conversationId={conversationId}
+            history={messages
+              .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim() && !m.streaming)
+              .map((m) => ({ role: m.role, content: m.content }))}
+            model={(() => {
+              try {
+                const saved = localStorage.getItem(`jcowork_model_${userId}`);
+                if (saved) {
+                  const parsed = JSON.parse(saved);
+                  if (parsed.provider && parsed.model) return `${parsed.provider}:${parsed.model}`;
+                }
+              } catch {}
+              return undefined;
+            })()}
+            onUserMessage={handleVoiceUser}
+            onAssistantDelta={handleVoiceDelta}
+            onAssistantEnd={handleVoiceEnd}
+            onError={(m) => {
+              setStatusMsg(m === 'MIC_DENIED' ? t('voiceMicDenied') : m === 'SCREEN_DENIED' ? t('voiceScreenDenied') : m);
+              setTimeout(() => setStatusMsg(''), 5000);
+            }}
+            onClose={closeVoice}
+            clientRefOut={voiceClientRef}
+            onTaskEvent={applyTaskEvent}
+            onUiAck={(ok, error) => {
+              if (!ok) {
+                setStatusMsg(error || 'UI event rejected');
+                setTimeout(() => setStatusMsg(''), 3000);
+              }
+            }}
+          />
+        ) : (
+        <>
         {/* Selected documents chips */}
         {selectedDocs.length > 0 && (
           <div style={{ marginBottom: 8 }}>
@@ -1816,44 +1945,9 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             </button>
           )}
         </div>
+        </>
+        )}
       </div>
-
-      {/* Full-duplex voice call: floating mute/hang-up controls; the
-          transcript and replies render in the message list above. */}
-      {voiceOpen && (
-        <VoiceCall
-          token={token}
-          conversationId={conversationId}
-          history={messages
-            .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim() && !m.streaming)
-            .map((m) => ({ role: m.role, content: m.content }))}
-          model={(() => {
-            try {
-              const saved = localStorage.getItem(`jcowork_model_${userId}`);
-              if (saved) {
-                const parsed = JSON.parse(saved);
-                if (parsed.provider && parsed.model) return `${parsed.provider}:${parsed.model}`;
-              }
-            } catch {}
-            return undefined;
-          })()}
-          onUserMessage={handleVoiceUser}
-          onAssistantDelta={handleVoiceDelta}
-          onAssistantEnd={handleVoiceEnd}
-          onError={(m) => {
-            setStatusMsg(m === 'MIC_DENIED' ? t('voiceMicDenied') : m);
-            setTimeout(() => setStatusMsg(''), 5000);
-          }}
-          onClose={closeVoice}
-          clientRefOut={voiceClientRef}
-          onUiAck={(ok, error) => {
-            if (!ok) {
-              setStatusMsg(error || 'UI event rejected');
-              setTimeout(() => setStatusMsg(''), 3000);
-            }
-          }}
-        />
-      )}
     </div>
   );
 }

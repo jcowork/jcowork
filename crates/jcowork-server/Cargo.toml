@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 jcowork-gateway = { workspace = true }
 jcowork-voice = { workspace = true }
+jcowork-daemon = { workspace = true }
 jcowork-agent = { workspace = true }
 jcowork-memory = { workspace = true }
 jcowork-skills = { workspace = true }

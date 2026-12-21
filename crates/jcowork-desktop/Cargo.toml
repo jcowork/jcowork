@@ -14,6 +14,7 @@ tauri-build = { workspace = true }
 jcowork-server = { workspace = true }
 jcowork-gateway = { workspace = true }
 jcowork-voice = { workspace = true }
+jcowork-daemon = { workspace = true }
 jcowork-memory = { workspace = true }
 jcowork-skills = { workspace = true }
 jcowork-tools = { workspace = true }
@@ -35,3 +36,4 @@ dashmap = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 open = { workspace = true }
+base64 = { workspace = true }

@@ -265,6 +265,19 @@ impl TestApp {
             issued: captcha_issued.clone(),
         }));
 
+        let daemon = Arc::new(jcowork_daemon::Daemon::new(jcowork_daemon::DaemonDeps {
+            llm_router: llm_router.clone(),
+            tool_registry: tool_registry.clone(),
+            memory_manager: memory_manager.clone(),
+            skill_manager: skill_manager.clone(),
+            log_writer: log_writer.clone(),
+            data_dir: data_dir.clone(),
+            default_model: "mock:test-model".to_string(),
+            task_store: Some(Arc::new(jcowork_storage::BackgroundTaskStore::new(pool.clone()))),
+            background_model: None,
+            executor: None,
+        }));
+
         let state = AppState {
             session_manager,
             auth_config: AuthConfig {
@@ -277,6 +290,7 @@ impl TestApp {
             memory_manager,
             skill_manager,
             tool_registry,
+            daemon,
             connector_manager,
             user_store,
             log_writer,
@@ -2296,6 +2310,86 @@ async fn test_voice_config_delete_falls_back_to_env() {
         .make_request_with_token(Some(&token), "GET", "/api/admin/voice", None)
         .await;
     assert_eq!(json_body(res).await["source"], json!("env"));
+}
+
+/// Full-duplex realtime fields round-trip through the admin API: the model
+/// name drives the workspace-bound endpoint, and the hybrid switch is stored
+/// independently from the credentials so it can be toggled without losing them.
+#[tokio::test]
+async fn test_voice_config_realtime_model_fields() {
+    let app = TestApp::new().await;
+    let token = app.seed_and_login_admin().await;
+
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({
+                "api_key": "sk-voice-test",
+                "workspace_id": "ws-full",
+                "asr_model": "qwen3.8-omni-flash-realtime",
+                "realtime_voice": "Serena",
+                "hybrid": true,
+            })),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["asr_model"], json!("qwen3.8-omni-flash-realtime"));
+    assert_eq!(body["realtime_voice"], json!("Serena"));
+    assert_eq!(body["hybrid"], json!(true));
+    assert_eq!(body["hybrid_active"], json!(true));
+    assert_eq!(
+        body["asr_url"],
+        json!("wss://ws-full.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime")
+    );
+
+    // A local backend keeps the stored hybrid flag but makes it inactive.
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"backend": "local"})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["hybrid"], json!(true));
+    assert_eq!(body["hybrid_active"], json!(false));
+
+    // Turning hybrid off keeps the credentials and endpoint stored.
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"backend": "cloud", "hybrid": false, "realtime_voice": "Tina"})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["hybrid"], json!(false));
+    assert_eq!(body["hybrid_active"], json!(false));
+    assert_eq!(body["realtime_voice"], json!("Tina"));
+    assert_eq!(body["api_key_set"], json!(true));
+
+    // Changing the model re-derives the endpoint when no override is sent.
+    let res = app
+        .make_request_with_token(
+            Some(&token),
+            "PUT",
+            "/api/admin/voice",
+            Some(json!({"asr_model": "qwen3.8-omni-flash-realtime-preview"})),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(
+        body["asr_url"],
+        json!("wss://ws-full.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime-preview")
+    );
 }
 
 // ── Admin phone assignment ──
@@ -4469,4 +4563,709 @@ async fn test_voiceprint_enrollment_and_gate() {
     asr_task.abort();
     serve_task.abort();
     embed_task.abort();
+}
+
+// ── Hybrid full-duplex voice (Qwen Omni foreground + daemon background) ──
+
+/// Read voice WS events into `log` until `done(&log)` holds or `timeout`
+/// elapses. Binary frames are skipped (the voice channel is JSON-only).
+async fn voice_pump<S>(
+    ws: &mut S,
+    log: &mut Vec<serde_json::Value>,
+    timeout: std::time::Duration,
+    mut done: impl FnMut(&[serde_json::Value]) -> bool,
+) where
+    S: futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !done(log) {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for voice event; collected: {log:#?}"
+        );
+        let msg = tokio::time::timeout(left, ws.next())
+            .await
+            .expect("voice pump timeout")
+            .expect("voice ws closed")
+            .expect("voice ws error");
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
+            log.push(serde_json::from_str(&t).expect("voice event must be JSON"));
+        }
+    }
+}
+
+/// Poll a shared observation (recorded mock frames / spoken texts) until the
+/// predicate holds, panicking with `what` on timeout.
+async fn wait_until(what: &str, timeout: std::time::Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Drive `/api/voice` in hybrid mode against a mock Omni realtime upstream:
+/// foreground text/audio streaming, barge-in isolation (cancels only the
+/// foreground response), a `task_submit` function call creating a daemon
+/// background task, FIFO result announcement through the fallback local TTS,
+/// and task events on both the voice WS and a concurrent text chat WS
+/// (`/api/ws`).
+#[tokio::test]
+async fn test_voice_hybrid_full_duplex_with_background_task() {
+    use base64::Engine as _;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let _voice_env_guard = VOICE_ENV_LOCK.lock().await;
+
+    // Mock local TTS (announcement fallback): records every spoken sentence,
+    // answers with two PCM frames per chunk and `done` on finish.
+    let spoken_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let spoken_for_tts = spoken_log.clone();
+    let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tts_addr = tts_listener.local_addr().unwrap();
+    let tts_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = tts_listener.accept().await else { break };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or(json!({}));
+                    match v["type"].as_str().unwrap_or("") {
+                        "text" => {
+                            spoken_for_tts
+                                .lock()
+                                .unwrap()
+                                .push(v["text"].as_str().unwrap_or("").to_string());
+                            for i in 0..2u8 {
+                                if ws.send(Message::Binary(vec![i; 1920].into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        "finish" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"type": "done"}).to_string().into()))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    // Mock Omni realtime upstream: records every client frame, answers
+    // `session.update` with `session.updated`, and forwards test-scripted
+    // server events.
+    let rt_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let rt_frames_for_server = rt_frames.clone();
+    let (rt_cmd_tx, mut rt_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    let rt_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = rt_listener.accept().await else { break };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            let (mut sink, mut source) = ws.split();
+            'conn: loop {
+                tokio::select! {
+                    cmd = rt_cmd_rx.recv() => match cmd {
+                        Some(ev) => {
+                            if sink.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                break 'conn;
+                            }
+                        }
+                        None => return,
+                    },
+                    msg = source.next() => match msg {
+                        Some(Ok(Message::Text(t))) => {
+                            let v: serde_json::Value = serde_json::from_str(&t).unwrap_or(json!({}));
+                            let ty = v["type"].as_str().unwrap_or("").to_string();
+                            rt_frames_for_server.lock().unwrap().push(v);
+                            if ty == "session.update"
+                                && sink
+                                    .send(Message::Text(
+                                        json!({"type": "session.updated"}).to_string().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                            {
+                                break 'conn;
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break 'conn,
+                    },
+                }
+            }
+        }
+    });
+
+    // Hybrid needs cloud credentials + workspace id; the mock realtime
+    // endpoint is reached through JCWORK_VOICE_ASR_URL. Cloud TTS points at a
+    // dead port so announcements fall back to the local mock sidecar.
+    // SAFETY: exclusive via VOICE_ENV_LOCK; env restored right after the
+    // AppState snapshot taken by TestApp::new().
+    unsafe {
+        std::env::set_var("DASHSCOPE_API_KEY", "sk-voice-test");
+        std::env::set_var("JCWORK_VOICE_WORKSPACE_ID", "ws-voice-test");
+        std::env::set_var("JCWORK_VOICE_ASR_URL", format!("ws://{rt_addr}/realtime"));
+        std::env::set_var("JCWORK_VOICE_TTS_URL", "ws://127.0.0.1:1/inference");
+        std::env::set_var("JCWORK_VOICE_LOCAL_ASR_URL", "ws://127.0.0.1:1/asr");
+        std::env::set_var("JCWORK_VOICE_LOCAL_TTS_URL", format!("ws://{tts_addr}/tts"));
+        std::env::remove_var("JCWORK_VOICE_BACKEND");
+        std::env::remove_var("JCWORK_VOICE_HYBRID");
+        std::env::remove_var("JCWORK_VOICE_REALTIME_VOICE");
+    }
+    let app = TestApp::new().await;
+    // SAFETY: same rationale as above — restoring the process environment.
+    unsafe {
+        std::env::remove_var("DASHSCOPE_API_KEY");
+        std::env::remove_var("JCWORK_VOICE_WORKSPACE_ID");
+        std::env::remove_var("JCWORK_VOICE_ASR_URL");
+        std::env::remove_var("JCWORK_VOICE_TTS_URL");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_ASR_URL");
+        std::env::remove_var("JCWORK_VOICE_LOCAL_TTS_URL");
+    }
+    let token = app.bootstrap_admin().await;
+    let new_pass = app.change_admin_password(&token).await;
+    let (status, resp) = app
+        .login_raw(jcowork_gateway::auth::DEFAULT_ADMIN_USERNAME, &new_pass)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = resp["token"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // Concurrent text chat WS on the same conversation: must receive
+    // background task notifications/results and serve task_list/task_cancel.
+    let (text_ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/ws?token={token}&conv=voicehybrid1"
+    ))
+    .await
+    .unwrap();
+    let (mut text_sink, mut text_source) = text_ws.split();
+    let text_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let text_events_for_task = text_events.clone();
+    let text_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = text_source.next().await {
+            if let Message::Text(t) = msg {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                    text_events_for_task.lock().unwrap().push(v);
+                }
+            }
+        }
+    });
+    // Synchronize: once task_list is answered the daemon subscription (made
+    // at handler start) is guaranteed to be live before a task is submitted.
+    text_sink
+        .send(Message::Text(json!({"type": "task_list"}).to_string().into()))
+        .await
+        .unwrap();
+    wait_until("initial task_list", std::time::Duration::from_secs(5), || {
+        text_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"].as_str() == Some("task_list"))
+    })
+    .await;
+
+    // ── Phase 1: hybrid session handshake ──
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/voice?token={token}&conv=voicehybrid1"
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "start", "history": [], "model": "mock:test-model"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(15), |log| {
+        log.iter().any(|e| e["type"].as_str() == Some("voice_ready"))
+    })
+    .await;
+    let ready = events
+        .iter()
+        .find(|e| e["type"].as_str() == Some("voice_ready"))
+        .unwrap();
+    assert_eq!(ready["mode"].as_str(), Some("hybrid"), "hybrid voice_ready: {ready}");
+
+    // Host mic audio reaches the realtime upstream.
+    ws.send(Message::Binary(vec![0u8; 640].into())).await.unwrap();
+    wait_until("input_audio_buffer.append", std::time::Duration::from_secs(5), || {
+        rt_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f["type"].as_str() == Some("input_audio_buffer.append"))
+    })
+    .await;
+
+    // Screen-share frames from the call panel (camera button) reach the
+    // realtime upstream's image buffer verbatim.
+    ws.send(Message::Text(
+        json!({"type": "screen_share", "active": true}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let frame_b64 = base64::engine::general_purpose::STANDARD.encode(b"fake-jpeg-frame");
+    ws.send(Message::Text(
+        json!({"type": "screen_frame", "data": frame_b64}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    wait_until("input_image_buffer.append", std::time::Duration::from_secs(5), || {
+        rt_frames.lock().unwrap().iter().any(|f| {
+            f["type"].as_str() == Some("input_image_buffer.append")
+                && f["image"].as_str() == Some(frame_b64.as_str())
+        })
+    })
+    .await;
+
+    // Foreground session config: minimal tool surface + full-duplex policy.
+    {
+        let frames = rt_frames.lock().unwrap();
+        let update = frames
+            .iter()
+            .find(|f| f["type"].as_str() == Some("session.update"))
+            .expect("session.update must be sent to the realtime upstream");
+        let session = &update["session"];
+        assert!(session.get("voice").is_none());
+        assert_eq!(session["audio"]["output"]["voice"].as_str(), Some("Tina"));
+        assert_eq!(session["turn_detection"]["type"].as_str(), Some("server_vad"));
+        assert_eq!(session["modalities"], json!(["text", "audio"]));
+        let instructions = session["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains("全双工语音前台策略") && instructions.contains("task_submit"),
+            "foreground policy missing from instructions"
+        );
+        let names: Vec<&str> = session["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for needed in ["task_cancel", "task_status", "task_submit"] {
+            assert!(names.contains(&needed), "missing foreground tool {needed}: {names:?}");
+        }
+        assert!(
+            !names.contains(&"shell") && !names.contains(&"file_write"),
+            "heavy tools must not be exposed to the omni foreground: {names:?}"
+        );
+    }
+
+    // ── Phase 2: foreground reply streaming + barge-in isolation ──
+    let reply_pcm = vec![1u8, 2, 3, 4];
+    rt_cmd_tx
+        .send(json!({"type": "response.created", "response": {"id": "resp_1"}}))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({"type": "response.audio_transcript.delta", "delta": "好的，"}))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({
+            "type": "response.audio.delta",
+            "delta": base64::engine::general_purpose::STANDARD.encode(&reply_pcm),
+        }))
+        .unwrap();
+    let mark = events.len();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(10), |log| {
+        log[mark..].iter().any(|e| e["type"].as_str() == Some("text_delta"))
+            && log[mark..].iter().any(|e| e["type"].as_str() == Some("tts_audio"))
+    })
+    .await;
+    let slice = &events[mark..];
+    let text_delta = slice
+        .iter()
+        .find(|e| e["type"].as_str() == Some("text_delta"))
+        .unwrap();
+    assert_eq!(text_delta["content"].as_str(), Some("好的，"));
+    let audio_ev = slice
+        .iter()
+        .find(|e| e["type"].as_str() == Some("tts_audio"))
+        .unwrap();
+    let pcm = base64::engine::general_purpose::STANDARD
+        .decode(audio_ev["data"].as_str().expect("tts_audio.data"))
+        .unwrap();
+    assert_eq!(pcm, reply_pcm);
+
+    // Server VAD barge-in while the foreground response is active: cancels
+    // only the foreground response (response.cancel upstream + tts_cancel /
+    // user_speaking to the host).
+    rt_cmd_tx
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    let mark = events.len();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(10), |log| {
+        log[mark..].iter().any(|e| e["type"].as_str() == Some("user_speaking"))
+    })
+    .await;
+    let types: Vec<&str> = events[mark..]
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    let cancel_idx = types
+        .iter()
+        .position(|t| *t == "tts_cancel")
+        .unwrap_or_else(|| panic!("barge-in must send tts_cancel: {types:?}"));
+    let speaking_idx = types
+        .iter()
+        .position(|t| *t == "user_speaking")
+        .unwrap();
+    assert!(
+        cancel_idx < speaking_idx,
+        "tts_cancel must precede user_speaking: {types:?}"
+    );
+    wait_until("upstream response.cancel", std::time::Duration::from_secs(5), || {
+        rt_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f["type"].as_str() == Some("response.cancel"))
+    })
+    .await;
+
+    rt_cmd_tx
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    let transcript = "帮我深度调研量子计算最新进展";
+    rt_cmd_tx
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": transcript,
+        }))
+        .unwrap();
+    let mark = events.len();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(10), |log| {
+        log[mark..].iter().any(|e| e["type"].as_str() == Some("asr_final"))
+    })
+    .await;
+    let asr_final = events[mark..]
+        .iter()
+        .find(|e| e["type"].as_str() == Some("asr_final"))
+        .unwrap();
+    assert_eq!(asr_final["text"].as_str(), Some(transcript));
+
+    // Close out the cancelled foreground response: the turn ends with `done`.
+    rt_cmd_tx
+        .send(json!({"type": "response.done", "response": {"id": "resp_1", "output": []}}))
+        .unwrap();
+    let mark = events.len();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(10), |log| {
+        log[mark..].iter().any(|e| e["type"].as_str() == Some("done"))
+    })
+    .await;
+
+    // ── Phase 3: task_submit function call → daemon background task ──
+    let objective = "调研量子计算最新进展";
+    let tool_args = json!({"objective": objective, "kind": "research"}).to_string();
+    let phase3_mark = events.len();
+    rt_cmd_tx
+        .send(json!({"type": "response.created", "response": {"id": "resp_2"}}))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call", "id": "item_1", "call_id": "call_1",
+                "name": "task_submit", "arguments": "",
+            },
+        }))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "item_1", "call_id": "call_1", "delta": tool_args,
+        }))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({
+            "type": "response.function_call_arguments.done",
+            "item_id": "item_1", "call_id": "call_1", "arguments": tool_args,
+        }))
+        .unwrap();
+    rt_cmd_tx
+        .send(json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_2",
+                "output": [{
+                    "type": "function_call", "id": "item_1", "call_id": "call_1",
+                    "name": "task_submit", "arguments": tool_args,
+                }],
+            },
+        }))
+        .unwrap();
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(15), |log| {
+        log[phase3_mark..]
+            .iter()
+            .any(|e| e["type"].as_str() == Some("tool_call_start"))
+            && log[phase3_mark..]
+                .iter()
+                .any(|e| e["type"].as_str() == Some("tool_call_end"))
+    })
+    .await;
+    let start_ev = events[phase3_mark..]
+        .iter()
+        .find(|e| e["type"].as_str() == Some("tool_call_start"))
+        .unwrap();
+    assert_eq!(start_ev["name"].as_str(), Some("task_submit"));
+    assert_eq!(start_ev["call_id"].as_str(), Some("call_1"));
+    let end_ev = events[phase3_mark..]
+        .iter()
+        .find(|e| e["type"].as_str() == Some("tool_call_end"))
+        .unwrap();
+    assert_eq!(end_ev["name"].as_str(), Some("task_submit"));
+    let submit_result: serde_json::Value = serde_json::from_str(
+        end_ev["result"].as_str().expect("tool_call_end.result"),
+    )
+    .expect("task_submit result must be JSON");
+    assert_eq!(submit_result["ok"].as_bool(), Some(true), "task_submit failed: {submit_result}");
+    assert_eq!(submit_result["status"].as_str(), Some("queued"));
+    assert_eq!(submit_result["kind"].as_str(), Some("research"));
+    let task_id = submit_result["task_id"].as_str().expect("task_id").to_string();
+    assert!(task_id.starts_with("bg_"), "unexpected task id: {task_id}");
+
+    // The daemon routed the tool output back to the realtime session and
+    // asked for the follow-up response.
+    wait_until(
+        "function_call_output + response.create upstream",
+        std::time::Duration::from_secs(5),
+        || {
+            let frames = rt_frames.lock().unwrap();
+            let has_output = frames.iter().any(|f| {
+                f["type"].as_str() == Some("conversation.item.create")
+                    && f["item"]["type"].as_str() == Some("function_call_output")
+                    && f["item"]["call_id"].as_str() == Some("call_1")
+            });
+            let has_create = frames
+                .iter()
+                .any(|f| f["type"].as_str() == Some("response.create"));
+            has_output && has_create
+        },
+    )
+    .await;
+    {
+        let frames = rt_frames.lock().unwrap();
+        let out = frames
+            .iter()
+            .find(|f| {
+                f["type"].as_str() == Some("conversation.item.create")
+                    && f["item"]["type"].as_str() == Some("function_call_output")
+            })
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(out["item"]["output"].as_str().expect("output string")).unwrap();
+        assert_eq!(payload["ok"].as_bool(), Some(true));
+        assert_eq!(payload["task_id"].as_str(), Some(task_id.as_str()));
+    }
+
+    // Background task events arrive on the voice WS (task_update + task_result
+    // with the spoken announcement and the LLM-facing notice).
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(15), |log| {
+        log[phase3_mark..].iter().any(|e| {
+            e["type"].as_str() == Some("task_result")
+                && e["id"].as_str() == Some(task_id.as_str())
+        })
+    })
+    .await;
+    let slice = &events[phase3_mark..];
+    assert!(
+        slice.iter().any(|e| {
+            e["type"].as_str() == Some("task_update")
+                && e["id"].as_str() == Some(task_id.as_str())
+                && e["status"].as_str() == Some("succeeded")
+        }),
+        "voice WS must observe task_update(succeeded): {slice:#?}"
+    );
+    let result_ev = slice
+        .iter()
+        .find(|e| {
+            e["type"].as_str() == Some("task_result")
+                && e["id"].as_str() == Some(task_id.as_str())
+        })
+        .unwrap();
+    assert_eq!(
+        result_ev["status"].as_str(),
+        Some("succeeded"),
+        "task failed: {result_ev}"
+    );
+    let announcement = result_ev["announcement"].as_str().unwrap_or("");
+    assert!(
+        announcement.contains("已完成") && announcement.contains(objective),
+        "unexpected announcement: {announcement}"
+    );
+    let notice = result_ev["notice"].as_str().unwrap_or("");
+    assert!(
+        notice.contains("[后台任务结果]") && notice.contains("状态：已完成"),
+        "unexpected notice: {notice}"
+    );
+    let result_text = result_ev["result"].as_str().unwrap_or("");
+    assert!(
+        result_text.to_ascii_lowercase().contains("mock response"),
+        "unexpected task result: {result_text}"
+    );
+
+    // The finished task is announced during an idle gap through the local TTS
+    // fallback, and its audio is forwarded to the host.
+    voice_pump(&mut ws, &mut events, std::time::Duration::from_secs(15), |log| {
+        log[phase3_mark..]
+            .iter()
+            .any(|e| e["type"].as_str() == Some("tts_audio"))
+    })
+    .await;
+    wait_until(
+        "announcement spoken via local TTS fallback",
+        std::time::Duration::from_secs(10),
+        || {
+            spoken_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains(objective) && s.contains("已完成"))
+        },
+    )
+    .await;
+
+    // ── Text chat WS on the same conversation ──
+    wait_until("text WS task_result", std::time::Duration::from_secs(5), || {
+        text_events.lock().unwrap().iter().any(|e| {
+            e["type"].as_str() == Some("task_result")
+                && e["id"].as_str() == Some(task_id.as_str())
+                && e["status"].as_str() == Some("succeeded")
+        })
+    })
+    .await;
+    {
+        let log = text_events.lock().unwrap();
+        assert!(
+            log.iter().any(|e| {
+                e["type"].as_str() == Some("task_update")
+                    && e["id"].as_str() == Some(task_id.as_str())
+            }),
+            "text WS must receive task_update"
+        );
+        let result_ev = log
+            .iter()
+            .find(|e| {
+                e["type"].as_str() == Some("task_result")
+                    && e["id"].as_str() == Some(task_id.as_str())
+            })
+            .unwrap();
+        assert_eq!(result_ev["status"].as_str(), Some("succeeded"));
+        assert!(result_ev["announcement"]
+            .as_str()
+            .unwrap_or("")
+            .contains("已完成"));
+        assert!(result_ev["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[后台任务结果]"));
+    }
+
+    // task_list rehydrates finished tasks; cancelling a terminal task is an
+    // idempotent success; unknown ids are rejected.
+    text_sink
+        .send(Message::Text(json!({"type": "task_list"}).to_string().into()))
+        .await
+        .unwrap();
+    wait_until(
+        "text WS task_list containing the task",
+        std::time::Duration::from_secs(5),
+        || {
+            text_events.lock().unwrap().iter().any(|e| {
+                e["type"].as_str() == Some("task_list")
+                    && e["tasks"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .any(|t| t["id"].as_str() == Some(task_id.as_str()))
+                        })
+                        .unwrap_or(false)
+            })
+        },
+    )
+    .await;
+    text_sink
+        .send(Message::Text(
+            json!({"type": "task_cancel", "task_id": task_id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    wait_until(
+        "task_cancel_ack for terminal task",
+        std::time::Duration::from_secs(5),
+        || {
+            text_events.lock().unwrap().iter().any(|e| {
+                e["type"].as_str() == Some("task_cancel_ack")
+                    && e["task_id"].as_str() == Some(task_id.as_str())
+                    && e["ok"].as_bool() == Some(true)
+            })
+        },
+    )
+    .await;
+    {
+        let log = text_events.lock().unwrap();
+        let ack = log
+            .iter()
+            .find(|e| {
+                e["type"].as_str() == Some("task_cancel_ack")
+                    && e["task_id"].as_str() == Some(task_id.as_str())
+            })
+            .unwrap();
+        assert_eq!(
+            ack["status"].as_str(),
+            Some("succeeded"),
+            "terminal task must keep its status: {ack}"
+        );
+        assert_eq!(ack["task"]["id"].as_str(), Some(task_id.as_str()));
+    }
+    text_sink
+        .send(Message::Text(
+            json!({"type": "task_cancel", "task_id": "bg_missing"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    wait_until(
+        "task_cancel_ack error for unknown task",
+        std::time::Duration::from_secs(5),
+        || {
+            text_events.lock().unwrap().iter().any(|e| {
+                e["type"].as_str() == Some("task_cancel_ack")
+                    && e["task_id"].as_str() == Some("bg_missing")
+                    && e["ok"].as_bool() == Some(false)
+            })
+        },
+    )
+    .await;
+
+    let _ = ws.close(None).await;
+    let _ = text_sink.close().await;
+    rt_task.abort();
+    tts_task.abort();
+    text_task.abort();
+    serve_task.abort();
 }

@@ -2810,15 +2810,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "jcowork-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dashmap",
+ "jcowork-agent",
+ "jcowork-llm",
+ "jcowork-logs",
+ "jcowork-memory",
+ "jcowork-skills",
+ "jcowork-storage",
+ "jcowork-tools",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "jcowork-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "dashmap",
  "dotenvy",
  "jcowork-connectors",
  "jcowork-cron",
+ "jcowork-daemon",
  "jcowork-feishu",
  "jcowork-gateway",
  "jcowork-llm",
@@ -2880,6 +2905,7 @@ dependencies = [
  "jcowork-agent",
  "jcowork-connectors",
  "jcowork-cron",
+ "jcowork-daemon",
  "jcowork-feishu",
  "jcowork-llm",
  "jcowork-logs",
@@ -2980,6 +3006,7 @@ dependencies = [
  "jcowork-agent",
  "jcowork-connectors",
  "jcowork-cron",
+ "jcowork-daemon",
  "jcowork-feishu",
  "jcowork-gateway",
  "jcowork-llm",

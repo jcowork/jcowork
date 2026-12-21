@@ -221,6 +221,26 @@ async fn main() -> Result<()> {
         app_settings.clone(),
     ));
 
+    // Daemon coordinator: owns background task lifecycle, the FIFO
+    // announcement queue and the hybrid voice foreground tool router.
+    let daemon = jcowork_daemon::Daemon::new(jcowork_daemon::DaemonDeps {
+        llm_router: llm_router.clone(),
+        tool_registry: tool_registry.clone(),
+        memory_manager: memory_manager.clone(),
+        skill_manager: skill_manager.clone(),
+        log_writer: log_writer.clone(),
+        data_dir: data_dir.clone(),
+        default_model: config.default_model.clone(),
+        task_store: Some(Arc::new(jcowork_storage::BackgroundTaskStore::new(pool.clone()))),
+        background_model: None,
+        executor: None,
+    });
+    let recovered_tasks = daemon.recover_interrupted().await;
+    if recovered_tasks > 0 {
+        info!(count = recovered_tasks, "Marked interrupted background tasks after restart");
+    }
+    let daemon = Arc::new(daemon);
+
     let state = AppState {
         session_manager,
         auth_config,
@@ -230,6 +250,7 @@ async fn main() -> Result<()> {
         memory_manager,
         skill_manager,
         tool_registry,
+        daemon,
         connector_manager,
         user_store,
         log_writer,

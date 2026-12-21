@@ -22,15 +22,19 @@
 use axum::extract::ws::{Message, WebSocket};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use jcowork_agent::r#loop as agent_loop;
 use jcowork_agent::r#loop::AgentTurnOptions;
+use jcowork_daemon::DaemonEvent;
 use jcowork_logs::{build_llm_input, build_llm_output, build_voice_stage, LogEntry, LogWriter};
 use jcowork_llm::provider::{LlmProvider, StreamChunk};
 use jcowork_tools::base::ToolContext;
-use jcowork_voice::{AsrEvent, AsrSession, SpeechSegmenter, TtsEvent, TtsSession, VoiceConfig};
+use jcowork_voice::{
+    AsrEvent, AsrSession, OmniRealtimeClient, RealtimeEvent, RealtimeTool, SpeechSegmenter,
+    TtsEvent, TtsSession, VoiceConfig,
+};
 
 use crate::router::AppState;
 use crate::session::RunningTask;
@@ -382,13 +386,19 @@ async fn ensure_tts(
 }
 
 /// Handle one voice call WebSocket.
+///
+/// Routes to the hybrid full-duplex pipeline (Qwen Omni realtime foreground +
+/// daemon background tasks) when enabled and cloud-configured; otherwise the
+/// legacy ASR + agent loop + TTS pipeline runs. Fallback switch:
+/// `JCWORK_VOICE_HYBRID=off` (or admin `hybrid=false`), local backend, or
+/// missing cloud/workspace credentials.
 pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, state: AppState) {
-    let (mut ws_sender, mut ws_receiver) = ws.split();
     // Snapshot the live config: an admin edit mid-call applies to the next
     // call, not to the speech sessions already open on this one.
     let voice_cfg = state.voice.read().expect("voice config lock poisoned").clone();
 
     if !voice_cfg.is_configured() {
+        let (mut ws_sender, _) = ws.split();
         send_ev(&mut ws_sender, serde_json::json!({
             "type": "error",
             "message": "语音服务未配置：请配置云端 DASHSCOPE_API_KEY + JCWORK_VOICE_WORKSPACE_ID，或启动本地语音服务（scripts/setup-voice-lite.sh）",
@@ -396,6 +406,23 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
         .await;
         return;
     }
+
+    if voice_cfg.hybrid_enabled() {
+        hybrid_voice_ws_handler(ws, user_id, conv, state, voice_cfg).await;
+    } else {
+        voice_ws_handler_legacy(ws, user_id, conv, state, voice_cfg).await;
+    }
+}
+
+/// Legacy voice call pipeline: Omni ASR → agent loop → spoken rewrite → TTS.
+async fn voice_ws_handler_legacy(
+    ws: WebSocket,
+    user_id: String,
+    conv: String,
+    state: AppState,
+    voice_cfg: VoiceConfig,
+) {
+    let (mut ws_sender, mut ws_receiver) = ws.split();
 
     // ── Wait for the start message (history + model) ──
     let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
@@ -1185,6 +1212,606 @@ pub async fn voice_ws_handler(ws: WebSocket, user_id: String, conv: String, stat
         j.abort();
     }
     drop(asr);
+    drop(tts);
+}
+
+/// Hybrid full-duplex voice pipeline: Qwen Omni Realtime is the foreground
+/// conversational brain (speech in → speech + transcript + tool calls out),
+/// while the daemon executes heavy work asynchronously and queues finished
+/// results into a FIFO announcement channel spoken during speech gaps.
+///
+/// Barge-in isolation: `speech_started` only cancels the foreground response
+/// and flushes client playback; daemon background tasks keep running and
+/// their results are re-announced once the line is idle again.
+async fn hybrid_voice_ws_handler(
+    ws: WebSocket,
+    user_id: String,
+    conv: String,
+    state: AppState,
+    voice_cfg: VoiceConfig,
+) {
+    let (mut ws_sender, mut ws_receiver) = ws.split();
+
+    // ── Wait for the start message (history + model) ──
+    let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
+    let mut model = state.default_model.clone();
+    loop {
+        match ws_receiver.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let v: serde_json::Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match v["type"].as_str().unwrap_or("") {
+                    "start" => {
+                        if let Some(m) = v["model"].as_str() {
+                            if !m.is_empty() {
+                                model = m.to_string();
+                            }
+                        }
+                        if let Some(msgs) = v["history"].as_array() {
+                            for m in msgs {
+                                let role = m["role"].as_str().unwrap_or("");
+                                let content = m["content"].as_str().unwrap_or("");
+                                if (role == "user" || role == "assistant")
+                                    && !content.trim().is_empty()
+                                {
+                                    history.push(jcowork_llm::provider::ChatMessage {
+                                        role: role.to_string(),
+                                        content: content.to_string(),
+                                        tool_calls: None,
+                                        tool_call_id: None,
+                                        reasoning_content: None,
+                                        images: None,
+                                    });
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    "stop" => return,
+                    _ => continue,
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            Some(Err(_)) => return,
+            _ => continue,
+        }
+    }
+
+    let call_epoch = Instant::now();
+    log_stage(&state, &user_id, &conv, call_epoch, "session_start", serde_json::json!({
+        "model": model,
+        "history_len": history.len(),
+        "backend": "hybrid",
+        "asr_model": voice_cfg.asr_model,
+        "realtime_voice": voice_cfg.realtime_voice,
+    }));
+
+    // ── Foreground instructions + minimal tool surface ──
+    let custom_identity = agent_loop::load_agent_identity(&state.memory_manager, &user_id).await;
+    let (skill_prompt, enabled_skill_ids) =
+        agent_loop::build_skill_prompt(&state.memory_manager, &state.skill_manager, &user_id).await;
+    let base_prompt =
+        agent_loop::build_system_prompt_with_identity(custom_identity.as_deref(), &skill_prompt);
+    let mut instructions = String::new();
+    instructions.push_str(&base_prompt);
+    instructions.push_str("\n\n");
+    instructions.push_str(state.daemon.foreground_system_prompt());
+    // Compact recap of recent turns so the realtime model has continuity with
+    // the text conversation without shipping the full transcript.
+    let recap: Vec<&jcowork_llm::provider::ChatMessage> = history.iter().rev().take(8).collect();
+    if !recap.is_empty() {
+        instructions.push_str("\n\n【最近对话上下文】\n");
+        for m in recap.into_iter().rev() {
+            let label = if m.role == "user" { "用户" } else { "助手" };
+            let snippet = jcowork_daemon::truncate_chars(&m.content, 200);
+            instructions.push_str(&format!("{}：{}\n", label, snippet));
+        }
+    }
+    let realtime_tools: Vec<RealtimeTool> = state
+        .daemon
+        .foreground_tool_schemas(&enabled_skill_ids)
+        .into_iter()
+        .map(|t| {
+            RealtimeTool::new(t.function.name, t.function.description, t.function.parameters)
+        })
+        .collect();
+    let tool_names: Vec<String> = realtime_tools.iter().map(|t| t.name.clone()).collect();
+
+    // Register the foreground call so finished background tasks are queued in
+    // the FIFO announcement channel instead of being pushed as messages.
+    let _call_guard = state.daemon.begin_voice_call(&conv);
+    let mut daemon_rx = state.daemon.subscribe(&conv);
+
+    // ── Upstream realtime session (Qwen Omni full-duplex foreground) ──
+    let connected = tokio::time::timeout(
+        Duration::from_secs(10),
+        OmniRealtimeClient::connect(&voice_cfg, &instructions, &realtime_tools),
+    )
+    .await;
+    let (realtime, mut realtime_rx) = match connected {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            log_stage(&state, &user_id, &conv, call_epoch, "realtime_error", serde_json::json!({
+                "source": "connect", "message": e.to_string(),
+            }));
+            send_ev(&mut ws_sender, serde_json::json!({
+                "type": "error",
+                "message": format!("语音实时会话连接失败: {}", e),
+            }))
+            .await;
+            return;
+        }
+        Err(_) => {
+            log_stage(&state, &user_id, &conv, call_epoch, "realtime_error", serde_json::json!({
+                "source": "connect", "message": "timeout",
+            }));
+            send_ev(&mut ws_sender, serde_json::json!({
+                "type": "error", "message": "语音实时会话连接超时",
+            }))
+            .await;
+            return;
+        }
+    };
+
+    // Foreground tool results keyed by the epoch they were started in, so a
+    // result finishing after a barge-in is discarded instead of being
+    // injected into the wrong turn.
+    let (tool_tx, mut tool_rx) = mpsc::channel::<(u64, String, String, String)>(32);
+
+    let mut tts: Option<TtsSession> = None;
+    let mut tts_rx: Option<mpsc::Receiver<TtsEvent>> = None;
+    let mut tts_trace = TtsTrace::default();
+    let mut force_local_tts = false;
+    let mut announce_speaking = false;
+    let mut realtime_ready = false;
+    let mut realtime_active = false;
+    // Set once an upstream error has been forwarded, so the follow-up socket
+    // close does not overwrite it with the generic "disconnected" message.
+    let mut realtime_failed = false;
+    let mut user_speaking = false;
+    let mut pending_tool_calls: usize = 0;
+    let mut screen_frames: u64 = 0;
+    let mut turn_pending = false;
+    let mut turn_pending_at: Option<Instant> = None;
+    let mut epoch: u64 = 0;
+    let mut turn_seq: u32 = 0;
+    let mut turn_epoch: Option<Instant> = None;
+    let mut first_audio_logged = false;
+
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            // ── Client frames: binary mic audio / JSON control ──
+            msg = ws_receiver.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(buf))) => realtime.append_audio(&buf),
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            match v["type"].as_str().unwrap_or("") {
+                                "stop" => break,
+                                "screen_share" => {
+                                    // Screen sharing on/off (camera button in the
+                                    // call panel): frames follow as screen_frame.
+                                    log_stage(&state, &user_id, &conv, call_epoch, "screen_share", serde_json::json!({
+                                        "active": v["active"].as_bool().unwrap_or(false),
+                                    }));
+                                }
+                                "screen_frame" => {
+                                    // JPEG base64 frame from the browser's screen
+                                    // capture, forwarded to the realtime image
+                                    // buffer for multimodal understanding.
+                                    if let Some(image) = v["data"].as_str() {
+                                        if image.len() <= 400_000 {
+                                            realtime.append_image_b64(image);
+                                            screen_frames += 1;
+                                            if screen_frames == 1 {
+                                                log_stage(&state, &user_id, &conv, call_epoch, "screen_frame_first", serde_json::json!({
+                                                    "b64_len": image.len(),
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                                "ui_event" => {
+                                    // Generative-UI interaction during the call:
+                                    // same three-kind contract as the chat WS.
+                                    let ack = |ok: bool, error: Option<String>| {
+                                        serde_json::json!({"type": "ui_event_ack", "ok": ok, "error": error})
+                                    };
+                                    let ev: crate::gen_ui::UiEvent =
+                                        match serde_json::from_value(v["event"].clone()) {
+                                            Ok(e) => e,
+                                            Err(_) => {
+                                                send_ev(&mut ws_sender, ack(false, Some("event 缺失或非法".into()))).await;
+                                                continue;
+                                            }
+                                        };
+                                    let ui = state.session_manager.ui_state(&conv);
+                                    match ev.kind.as_str() {
+                                        "value" | "context" => {
+                                            let result = {
+                                                let mut s = ui.lock().unwrap();
+                                                if ev.kind == "value" { s.apply_value(&ev) } else { s.apply_context(&ev) }
+                                            };
+                                            let msg = match result {
+                                                Ok(()) => ack(true, None),
+                                                Err(e) => ack(false, Some(e)),
+                                            };
+                                            send_ev(&mut ws_sender, msg).await;
+                                            continue;
+                                        }
+                                        "action" => {
+                                            if let Err(e) = crate::gen_ui::UiState::validate_action(&ev) {
+                                                send_ev(&mut ws_sender, ack(false, Some(e))).await;
+                                                continue;
+                                            }
+                                            let duplicate = {
+                                                let mut s = ui.lock().unwrap();
+                                                let dup = s.seen_request(&ev.request_id);
+                                                if !dup {
+                                                    s.apply_action(&ev);
+                                                }
+                                                dup
+                                            };
+                                            send_ev(&mut ws_sender, ack(true, None)).await;
+                                            if duplicate {
+                                                // Idempotent replay — no new turn.
+                                                continue;
+                                            }
+                                            // A tap is an explicit interruption: cut
+                                            // the foreground reply and announcement
+                                            // audio, then hand the action prompt
+                                            // to the realtime model.
+                                            epoch += 1;
+                                            pending_tool_calls = 0;
+                                            realtime.cancel_response();
+                                            tts = None;
+                                            tts_rx = None;
+                                            announce_speaking = false;
+                                            send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                                            turn_seq += 1;
+                                            turn_epoch = Some(Instant::now());
+                                            first_audio_logged = false;
+                                            log_stage(&state, &user_id, &conv, call_epoch, "ui_action", serde_json::json!({
+                                                "seq": turn_seq, "ui": ev.ui_id, "action": ev.action_id,
+                                            }));
+                                            send_ev(&mut ws_sender, serde_json::json!({
+                                                "type": "ui_turn", "text": ev.content,
+                                            })).await;
+                                            turn_pending = true;
+                                            turn_pending_at = Some(Instant::now());
+                                            realtime.send_user_text(&ev.content);
+                                        }
+                                        other => {
+                                            send_ev(&mut ws_sender, ack(false, Some(format!("未知事件类型 {}", other)))).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            // ── Realtime foreground events ──
+            ev = realtime_rx.recv() => {
+                match ev {
+                    Some(RealtimeEvent::Ready) => {
+                        realtime_ready = true;
+                        log_stage(&state, &user_id, &conv, call_epoch, "realtime_ready", serde_json::json!({
+                            "model": voice_cfg.asr_model,
+                            "voice": voice_cfg.realtime_voice,
+                            "tools": tool_names,
+                        }));
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "voice_ready", "mode": "hybrid",
+                        })).await;
+                    }
+                    Some(RealtimeEvent::SpeechStarted) => {
+                        // Barge-in: cut the foreground reply and any queued
+                        // announcement, but never daemon background tasks.
+                        user_speaking = true;
+                        epoch += 1;
+                        pending_tool_calls = 0;
+                        turn_pending = false;
+                        turn_pending_at = None;
+                        realtime.cancel_response();
+                        tts = None;
+                        tts_rx = None;
+                        announce_speaking = false;
+                        log_stage(&state, &user_id, &conv, call_epoch, "barge_in", serde_json::json!({
+                            "epoch": epoch,
+                        }));
+                        send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                        send_ev(&mut ws_sender, serde_json::json!({"type": "user_speaking"})).await;
+                    }
+                    Some(RealtimeEvent::SpeechStopped) => {
+                        user_speaking = false;
+                    }
+                    Some(RealtimeEvent::TranscriptDelta { text, stash }) => {
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "asr_partial", "text": format!("{}{}", text, stash),
+                        })).await;
+                    }
+                    Some(RealtimeEvent::TranscriptCompleted { transcript }) => {
+                        let transcript = transcript.trim().to_string();
+                        if transcript.is_empty() {
+                            continue;
+                        }
+                        user_speaking = false;
+                        turn_seq += 1;
+                        turn_epoch = Some(Instant::now());
+                        first_audio_logged = false;
+                        turn_pending = true;
+                        turn_pending_at = Some(Instant::now());
+                        log_stage(&state, &user_id, &conv, call_epoch, "asr_final", serde_json::json!({
+                            "seq": turn_seq, "text": transcript,
+                        }));
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "asr_final", "text": transcript,
+                        })).await;
+                    }
+                    Some(RealtimeEvent::ResponseCreated) => {
+                        realtime_active = true;
+                        first_audio_logged = false;
+                        // The foreground reply takes audio priority over any
+                        // announcement currently being spoken.
+                        if announce_speaking {
+                            tts = None;
+                            tts_rx = None;
+                            announce_speaking = false;
+                            send_ev(&mut ws_sender, serde_json::json!({"type": "tts_cancel"})).await;
+                        }
+                        log_stage(&state, &user_id, &conv, call_epoch, "response_created", serde_json::json!({
+                            "seq": turn_seq,
+                        }));
+                    }
+                    Some(RealtimeEvent::ResponseTextDelta(text)) => {
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "text_delta", "content": text,
+                        })).await;
+                    }
+                    Some(RealtimeEvent::ResponseAudioDelta(pcm)) => {
+                        if !first_audio_logged {
+                            first_audio_logged = true;
+                            log_stage(&state, &user_id, &conv, call_epoch, "reply_first_audio", serde_json::json!({
+                                "seq": turn_seq,
+                                "turn_ms": turn_epoch.map(|te| te.elapsed().as_millis() as u64),
+                                "bytes": pcm.len(),
+                            }));
+                        }
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "tts_audio",
+                            "data": base64::engine::general_purpose::STANDARD.encode(&pcm),
+                        })).await;
+                    }
+                    Some(RealtimeEvent::ToolCall { call_id, name, arguments }) => {
+                        pending_tool_calls += 1;
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "tool_call_start",
+                            "name": name,
+                            "call_id": call_id,
+                            "arguments": arguments,
+                        })).await;
+                        let call_epoch_id = epoch;
+                        let daemon = state.daemon.clone();
+                        let tx = tool_tx.clone();
+                        let uid = user_id.clone();
+                        let cv = conv.clone();
+                        let tool_name = name.clone();
+                        tokio::spawn(async move {
+                            let output = match daemon
+                                .dispatch_foreground_tool(&uid, &cv, None, &tool_name, &arguments)
+                                .await
+                            {
+                                Ok(out) => out,
+                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+                            };
+                            let _ = tx.send((call_epoch_id, call_id, tool_name, output)).await;
+                        });
+                    }
+                    Some(RealtimeEvent::ResponseDone) => {
+                        realtime_active = false;
+                        if pending_tool_calls == 0 {
+                            turn_pending = false;
+                            turn_pending_at = None;
+                            log_stage(&state, &user_id, &conv, call_epoch, "turn_done", serde_json::json!({
+                                "seq": turn_seq,
+                                "turn_ms": turn_epoch.map(|te| te.elapsed().as_millis() as u64),
+                            }));
+                            send_ev(&mut ws_sender, serde_json::json!({
+                                "type": "done",
+                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                            })).await;
+                        }
+                    }
+                    Some(RealtimeEvent::Error(e)) => {
+                        log_stage(&state, &user_id, &conv, call_epoch, "realtime_error", serde_json::json!({
+                            "message": e,
+                        }));
+                        if !e.to_ascii_lowercase().contains("cancel") {
+                            realtime_failed = true;
+                            send_ev(&mut ws_sender, serde_json::json!({
+                                "type": "error",
+                                "message": format!("语音实时会话错误: {}", e),
+                            })).await;
+                        }
+                    }
+                    Some(RealtimeEvent::Closed) | None => {
+                        log_stage(&state, &user_id, &conv, call_epoch, "realtime_closed", serde_json::json!({"notified": realtime_failed}));
+                        if !realtime_failed {
+                            send_ev(&mut ws_sender, serde_json::json!({
+                                "type": "error", "message": "语音实时会话连接已断开",
+                            })).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            // ── Foreground tool results (epoch-gated) ──
+            Some((call_epoch_id, call_id, name, output)) = tool_rx.recv() => {
+                if call_epoch_id != epoch {
+                    // Barge-in happened while the tool was running: drop the
+                    // stale result instead of injecting it into the new turn.
+                    log_stage(&state, &user_id, &conv, call_epoch, "tool_result_stale", serde_json::json!({
+                        "name": name, "call_id": call_id,
+                    }));
+                    continue;
+                }
+                let clipped = jcowork_daemon::truncate_chars(&output, 4000);
+                send_ev(&mut ws_sender, serde_json::json!({
+                    "type": "tool_call_end",
+                    "name": name,
+                    "result": clipped,
+                })).await;
+                realtime.send_tool_result(&call_id, &clipped);
+                pending_tool_calls = pending_tool_calls.saturating_sub(1);
+                if pending_tool_calls == 0 {
+                    realtime.request_response();
+                }
+            }
+            // ── Daemon background task events ──
+            dev = async {
+                match daemon_rx.recv().await {
+                    Ok(ev) => Some(ev),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<Option<DaemonEvent>>().await
+                    }
+                }
+            } => {
+                if let Some(ev) = dev {
+                    if ev.user_id() == user_id {
+                        if let DaemonEvent::TaskResult { snapshot, .. } = &ev {
+                            log_stage(&state, &user_id, &conv, call_epoch, "task_result", serde_json::json!({
+                                "task_id": snapshot.id,
+                                "status": snapshot.status,
+                                "objective": jcowork_daemon::truncate_chars(&snapshot.objective, 120),
+                            }));
+                        }
+                        send_ev(&mut ws_sender, ev.to_json()).await;
+                    }
+                }
+            }
+            // ── Announcement TTS audio / lifecycle ──
+            ev = async {
+                match tts_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match ev {
+                    Some(TtsEvent::AudioDelta(pcm)) => {
+                        tts_trace.bytes += pcm.len() as u64;
+                        if !tts_trace.first_audio_logged {
+                            tts_trace.first_audio_logged = true;
+                            if let Some(at) = tts_trace.connect_at {
+                                log_stage(&state, &user_id, &conv, call_epoch, "tts_first_audio", serde_json::json!({
+                                    "ttfa_ms": at.elapsed().as_millis() as u64,
+                                    "bytes": pcm.len(),
+                                }));
+                            }
+                        }
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "tts_audio",
+                            "data": base64::engine::general_purpose::STANDARD.encode(&pcm),
+                        })).await;
+                    }
+                    Some(TtsEvent::Error(e)) => {
+                        log_stage(&state, &user_id, &conv, call_epoch, "tts_error", serde_json::json!({
+                            "message": e, "backend": tts.as_ref().map(|t| t.backend()),
+                        }));
+                        if tts.as_ref().map(|t| t.backend()) == Some("cloud") {
+                            force_local_tts = true;
+                        }
+                        tts = None;
+                        tts_rx = None;
+                        announce_speaking = false;
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "error", "message": format!("语音播报失败: {}", e),
+                        })).await;
+                    }
+                    Some(TtsEvent::Closed) | None => {
+                        tts = None;
+                        tts_rx = None;
+                        announce_speaking = false;
+                    }
+                    Some(TtsEvent::ResponseDone) => {
+                        log_stage(&state, &user_id, &conv, call_epoch, "tts_done", serde_json::json!({
+                            "bytes": tts_trace.bytes,
+                            "audio_ms": tts_trace.bytes / 48,
+                        }));
+                        announce_speaking = false;
+                        tts = None;
+                        tts_rx = None;
+                    }
+                }
+            }
+            // ── Idle tick: stale-turn expiry + FIFO announcement pump ──
+            _ = tick.tick() => {
+                if turn_pending
+                    && !realtime_active
+                    && !user_speaking
+                    && pending_tool_calls == 0
+                    && turn_pending_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                {
+                    turn_pending = false;
+                    turn_pending_at = None;
+                }
+                let idle = realtime_ready
+                    && !realtime_active
+                    && !user_speaking
+                    && !announce_speaking
+                    && pending_tool_calls == 0
+                    && !turn_pending;
+                if idle {
+                    if let Some(snap) = state.daemon.pop_announcement(&conv).await {
+                        let text = jcowork_daemon::announcement_text(&snap);
+                        log_stage(&state, &user_id, &conv, call_epoch, "announcement_start", serde_json::json!({
+                            "task_id": snap.id,
+                            "status": snap.status,
+                            "text": jcowork_daemon::truncate_chars(&text, 160),
+                        }));
+                        ensure_tts(
+                            &voice_cfg,
+                            &mut tts,
+                            &mut tts_rx,
+                            &mut ws_sender,
+                            &state,
+                            &user_id,
+                            &conv,
+                            call_epoch,
+                            &mut tts_trace,
+                            force_local_tts,
+                        ).await;
+                        if let Some(t) = tts.as_ref() {
+                            t.append_text(&text);
+                            t.finish();
+                            announce_speaking = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Hang up: drop only the foreground speech sessions. Background tasks
+    // keep running in the daemon and their results stay replayable in the
+    // text chat.
+    log_stage(&state, &user_id, &conv, call_epoch, "session_end", serde_json::json!({
+        "turns": turn_seq, "mode": "hybrid",
+    }));
+    drop(realtime);
     drop(tts);
 }
 

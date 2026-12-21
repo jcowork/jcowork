@@ -26,8 +26,24 @@ export interface VoiceClientOptions {
   model?: string;
 }
 
+export interface VoiceServerEvent {
+  type?: string;
+  text?: string;
+  content?: string;
+  message?: string;
+  data?: string;
+  ok?: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
+
 export interface VoiceCallbacks {
+  /** Server-side call state for the call panel (speaking/listening/...). */
   onState?: (state: VoiceState) => void;
+  /** Screen-share state changed (started via getDisplayMedia, or ended). */
+  onScreenShare?: (active: boolean, stream: MediaStream | null) => void;
+  /** Desktop-capture fallback: latest frame as a JPEG data URL (or null). */
+  onScreenPreview?: (dataUrl: string | null) => void;
   /** Live (partial) speech-to-text while the user is speaking. */
   onAsrPartial?: (text: string) => void;
   onAsrFinal?: (text: string) => void;
@@ -36,6 +52,8 @@ export interface VoiceCallbacks {
   onTurnEnd?: () => void;
   /** Generative-UI event acknowledgement from the voice channel. */
   onUiAck?: (ok: boolean, error?: string) => void;
+  /** Daemon background task events forwarded on the call channel. */
+  onTaskEvent?: (data: VoiceServerEvent) => void;
   onError?: (message: string) => void;
   /** Socket closed for any reason — the call is over. */
   onClose?: () => void;
@@ -100,6 +118,20 @@ export class VoiceClient {
   private captureCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private workletUrl: string | null = null;
+  private micMuted = false;
+  private audioSent = false;
+
+  // Screen sharing (camera button): display capture sampled at ~1 fps as
+  // JPEG frames and forwarded to the realtime model's image buffer.
+  private screenStream: MediaStream | null = null;
+  private screenVideo: HTMLVideoElement | null = null;
+  private screenCanvas: HTMLCanvasElement | null = null;
+  private screenTimer: number | null = null;
+  private screenSharing = false;
+  // Tauri/WKWebView has no getDisplayMedia: fall back to the desktop
+  // command that screenshots the display via the OS (returns base64 JPEG).
+  private nativeScreenInvoke: ((cmd: string) => Promise<unknown>) | null = null;
+  private nativeScreenBusy = false;
 
   // Playback graph (24 kHz PCM from the TTS stream)
   private playCtx: AudioContext | null = null;
@@ -117,6 +149,8 @@ export class VoiceClient {
   /** Open the socket and start mic capture. Call from a user gesture. */
   async start(): Promise<void> {
     this.cb.onState?.('connecting');
+    this.audioSent = false;
+    this.micMuted = false;
 
     // Mic permission first so a denial fails fast before any WS traffic.
     // On denial the overlay stays open showing the error banner — closing it
@@ -158,7 +192,7 @@ export class VoiceClient {
     };
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
-      let data: { type?: string; text?: string; content?: string; message?: string; data?: string; ok?: boolean; error?: string };
+      let data: VoiceServerEvent;
       try {
         data = JSON.parse(event.data);
       } catch {
@@ -184,6 +218,179 @@ export class VoiceClient {
       this.stopSources();
       this.maybeIdle();
     }
+  }
+
+  /** Mute/unmute the microphone without dropping the duplex session. */
+  setMicMuted(muted: boolean) {
+    this.micMuted = muted;
+    this.micStream?.getAudioTracks().forEach((t) => { t.enabled = !muted; });
+  }
+
+  isScreenSharing(): boolean {
+    return this.screenSharing;
+  }
+
+  /** Share the screen: getDisplayMedia → JPEG frames at ~1 fps sent over
+   *  the call WS as `screen_frame` (realtime `input_image_buffer.append`).
+   *  In the Tauri webview (no getDisplayMedia) uses the native capture command. */
+  async startScreenShare(): Promise<void> {
+    if (this.closed || this.screenSharing) return;
+    const md = navigator.mediaDevices;
+    if (md?.getDisplayMedia) {
+      try {
+        const stream = await md.getDisplayMedia({
+          video: { frameRate: { ideal: 5, max: 10 } },
+          audio: false,
+        });
+        if (this.closed) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        this.beginBrowserScreenShare(stream);
+        return;
+      } catch {
+        // WKWebView may expose the method but reject; try the native path
+        // before reporting failure.
+      }
+    }
+    const tauri = (window as unknown as {
+      __TAURI__?: { core?: { invoke?: (cmd: string) => Promise<unknown> } };
+    }).__TAURI__;
+    const invoke = tauri?.core?.invoke;
+    if (invoke) {
+      this.startNativeScreenShare(invoke);
+      return;
+    }
+    this.cb.onError?.('SCREEN_DENIED');
+  }
+
+  private beginBrowserScreenShare(stream: MediaStream) {
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => t.stop());
+      this.cb.onError?.('SCREEN_DENIED');
+      return;
+    }
+    this.screenStream = stream;
+    this.screenSharing = true;
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    this.screenVideo = video;
+    void video.play().catch(() => {});
+    track.addEventListener('ended', () => {
+      if (this.screenSharing) this.stopScreenShare();
+    });
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'screen_share', active: true }));
+    }
+    this.cb.onScreenShare?.(true, stream);
+    // Grab the first frame immediately, then once per second (API guidance).
+    this.captureScreenFrame();
+    this.screenTimer = window.setInterval(() => this.captureScreenFrame(), 1000);
+  }
+
+  private startNativeScreenShare(invoke: (cmd: string) => Promise<unknown>) {
+    this.nativeScreenInvoke = invoke;
+    this.nativeScreenBusy = false;
+    this.screenSharing = true;
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'screen_share', active: true }));
+    }
+    this.cb.onScreenShare?.(true, null);
+    void this.captureNativeScreenFrame();
+    this.screenTimer = window.setInterval(() => { void this.captureNativeScreenFrame(); }, 1000);
+  }
+
+  private async captureNativeScreenFrame() {
+    const invoke = this.nativeScreenInvoke;
+    // The realtime API requires at least one mic audio frame before images.
+    if (!this.screenSharing || !invoke || this.nativeScreenBusy || !this.audioSent || this.closed) return;
+    this.nativeScreenBusy = true;
+    try {
+      const data = await invoke('capture_screen_frame');
+      if (typeof data !== 'string' || !data || this.closed || !this.screenSharing) return;
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'screen_frame', data }));
+      }
+      this.cb.onScreenPreview?.(`data:image/jpeg;base64,${data}`);
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : '';
+      if (msg === 'SCREEN_PERMISSION' || msg === 'SCREEN_DENIED') {
+        this.stopScreenShare();
+        this.cb.onError?.('SCREEN_DENIED');
+      }
+      // Other transient capture errors: keep the share alive and retry next tick.
+    } finally {
+      this.nativeScreenBusy = false;
+    }
+  }
+
+  stopScreenShare() {
+    if (!this.screenSharing && !this.screenStream) return;
+    this.screenSharing = false;
+    if (this.screenTimer != null) {
+      window.clearInterval(this.screenTimer);
+      this.screenTimer = null;
+    }
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'screen_share', active: false }));
+    }
+    this.nativeScreenInvoke = null;
+    this.nativeScreenBusy = false;
+    this.screenStream?.getTracks().forEach((t) => t.stop());
+    this.screenStream = null;
+    if (this.screenVideo) {
+      this.screenVideo.srcObject = null;
+      this.screenVideo = null;
+    }
+    this.screenCanvas = null;
+    this.cb.onScreenPreview?.(null);
+    this.cb.onScreenShare?.(false, null);
+  }
+
+  private captureScreenFrame() {
+    const video = this.screenVideo;
+    // The realtime API requires at least one mic audio frame before images.
+    if (!this.screenSharing || !video || !this.audioSent || this.closed) return;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return;
+    if (!this.screenCanvas) this.screenCanvas = document.createElement('canvas');
+    const canvas = this.screenCanvas;
+    const scale = Math.min(1, 1280 / vw, 720 / vh);
+    const w = Math.max(2, Math.round(vw * scale));
+    const h = Math.max(2, Math.round(vh * scale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, w, h);
+    // Keep raw JPEG under ~190 KB so base64 stays below the 256 KB limit.
+    const attempt = (quality: number) => {
+      canvas.toBlob((blob) => {
+        if (!blob || this.closed || !this.screenSharing) return;
+        if (blob.size > 190 * 1024 && quality > 0.35) {
+          attempt(quality - 0.12);
+          return;
+        }
+        if (blob.size > 190 * 1024) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = typeof reader.result === 'string' ? reader.result : '';
+          const comma = result.indexOf(',');
+          if (comma < 0 || this.closed || !this.screenSharing) return;
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'screen_frame', data: result.slice(comma + 1) }));
+          }
+        };
+        reader.readAsDataURL(blob);
+      }, 'image/jpeg', quality);
+    };
+    attempt(0.72);
   }
 
   /** Whether an agent turn is in flight on the call (blocks new UI actions). */
@@ -217,7 +424,7 @@ export class VoiceClient {
 
   // ── Server events ──
 
-  private handleEvent(data: { type?: string; text?: string; content?: string; message?: string; data?: string; ok?: boolean; error?: string }) {
+  private handleEvent(data: VoiceServerEvent) {
     switch (data.type) {
       case 'voice_ready':
         this.ready = true;
@@ -284,6 +491,13 @@ export class VoiceClient {
       case 'error':
         this.cb.onError?.(data.message ?? 'Unknown error');
         break;
+      case 'task_update':
+      case 'task_result':
+      case 'task_list':
+      case 'task_cancel_ack':
+        // Daemon background task events (task panel + persisted notices).
+        this.cb.onTaskEvent?.(data);
+        break;
       default:
         // status / tool_call_* etc. — not surfaced in the call UI.
         break;
@@ -305,8 +519,9 @@ export class VoiceClient {
     const node = new AudioWorkletNode(ctx, 'pcm-capture');
     this.workletNode = node;
     node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-      if (!this.ready) return;
+      if (!this.ready || this.micMuted) return;
       if (this.ws?.readyState === WebSocket.OPEN) {
+        this.audioSent = true;
         this.ws.send(e.data);
       }
     };
@@ -377,8 +592,10 @@ export class VoiceClient {
   }
 
   private teardownMedia() {
+    this.stopScreenShare();
     this.flushPlayback();
     this.ready = false;
+    this.audioSent = false;
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
       this.workletNode.disconnect();

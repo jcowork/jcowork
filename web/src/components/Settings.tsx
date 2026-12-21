@@ -52,9 +52,27 @@ interface VoiceConfigDto {
   local_asr_url: string;
   local_tts_url: string;
   local_voice: string;
+  hybrid: boolean;
+  realtime_voice: string;
+  hybrid_active: boolean;
   cloud_configured: boolean;
   enabled: boolean;
   source: 'stored' | 'env';
+}
+
+interface VoiceFormState {
+  apiKey: string;
+  workspaceId: string;
+  asrModel: string;
+  ttsModel: string;
+  ttsVoice: string;
+  backend: 'cloud' | 'local';
+  localAsrUrl: string;
+  localTtsUrl: string;
+  localVoice: string;
+  hybrid: boolean;
+  realtimeVoice: string;
+  asrUrl: string;
 }
 
 interface SettingsProps {
@@ -120,11 +138,16 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
 
   // Admin voice-channel state (section renders for admins only)
   const [voiceCfg, setVoiceCfg] = useState<VoiceConfigDto | null>(null);
-  const [voiceForm, setVoiceForm] = useState({ apiKey: '', workspaceId: '', asrModel: '', ttsModel: '', ttsVoice: '', backend: 'cloud', localAsrUrl: '', localTtsUrl: '', localVoice: '' });
+  const [voiceForm, setVoiceForm] = useState<VoiceFormState>({
+    apiKey: '', workspaceId: '', asrModel: '', ttsModel: '', ttsVoice: '', backend: 'cloud',
+    localAsrUrl: '', localTtsUrl: '', localVoice: '', hybrid: true, realtimeVoice: '', asrUrl: '',
+  });
   const [voiceLoading, setVoiceLoading] = useState(true);
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'saved' | 'error'>('idle');
   const [voiceError, setVoiceError] = useState('');
+  // Which voice card triggered the last save, so errors/status show in one place.
+  const [voiceSection, setVoiceSection] = useState<'realtime' | 'service'>('realtime');
 
   // A4 voiceprint enrollment (all users; the gate applies to local ASR only)
   const [vpInfo, setVpInfo] = useState<{ enrolled: boolean; created_at?: string } | null>(null);
@@ -317,6 +340,15 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
 
   // --- Admin voice channel ---
 
+  // Mirrors `VoiceConfig::default_asr_url` on the server; an empty workspace
+  // means the endpoint cannot be derived yet.
+  const defaultRealtimeUrl = (workspaceId: string, asrModel: string) => {
+    const ws = workspaceId.trim();
+    if (!ws) return '';
+    const model = asrModel.trim() || voiceCfg?.asr_model || 'qwen3.8-omni-flash-realtime';
+    return `wss://${ws}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=${model}`;
+  };
+
   const applyVoiceConfig = (data: VoiceConfigDto) => {
     setVoiceCfg(data);
     // Never echo the API key back into the form; empty means "keep".
@@ -330,13 +362,35 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
       localAsrUrl: data.local_asr_url || '',
       localTtsUrl: data.local_tts_url || '',
       localVoice: data.local_voice || '',
+      hybrid: data.hybrid !== false,
+      realtimeVoice: data.realtime_voice || 'Tina',
+      asrUrl: data.asr_url || '',
     });
   };
 
-  const saveVoiceConfig = async () => {
+  // Editing the workspace or model refreshes the endpoint field while it still
+  // holds the auto-derived URL; a manually overridden URL is preserved.
+  const updateRealtimeTarget = (changes: { workspaceId?: string; asrModel?: string }) => {
+    const next = { ...voiceForm, ...changes };
+    const prevDerived = defaultRealtimeUrl(voiceForm.workspaceId, voiceForm.asrModel);
+    const current = voiceForm.asrUrl.trim();
+    if (!current || current === prevDerived) {
+      next.asrUrl = defaultRealtimeUrl(next.workspaceId, next.asrModel);
+    }
+    setVoiceForm(next);
+    setVoiceError('');
+  };
+
+  const saveVoiceConfig = async (section: 'realtime' | 'service' = 'service') => {
+    setVoiceSection(section);
     setVoiceSaving(true);
     setVoiceStatus('idle');
     setVoiceError('');
+    const derivedUrl = defaultRealtimeUrl(voiceForm.workspaceId, voiceForm.asrModel);
+    const endpoint = voiceForm.asrUrl.trim();
+    // Empty or auto-derived endpoints are left to the server so changing the
+    // workspace/model keeps re-deriving the workspace-bound realtime URL.
+    const asrUrl = !endpoint || endpoint === derivedUrl ? '' : endpoint;
     try {
       const res = await fetch('/api/admin/voice', {
         method: 'PUT',
@@ -351,6 +405,9 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
           local_asr_url: voiceForm.localAsrUrl.trim(),
           local_tts_url: voiceForm.localTtsUrl.trim(),
           local_voice: voiceForm.localVoice.trim(),
+          hybrid: voiceForm.hybrid,
+          realtime_voice: voiceForm.realtimeVoice.trim(),
+          asr_url: asrUrl,
         }),
       });
       const data = await res.json().catch(() => null);
@@ -368,6 +425,7 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
   };
 
   const clearStoredVoiceConfig = async () => {
+    setVoiceSection('service');
     setVoiceSaving(true);
     setVoiceStatus('idle');
     setVoiceError('');
@@ -766,6 +824,18 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
     fontSize: 11,
     marginLeft: 8,
     verticalAlign: 'middle',
+  };
+
+  const fieldStyle: React.CSSProperties = {
+    width: '100%', padding: '10px 12px', borderRadius: 8,
+    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
+    fontSize: 13, outline: 'none', boxSizing: 'border-box',
+  };
+
+  const noticeStyle: React.CSSProperties = {
+    padding: '8px 12px', marginBottom: 12, borderRadius: 6,
+    background: '#1f2a3a', border: '1px solid #1f6feb55', color: '#8ab4f8',
+    fontSize: 12, lineHeight: 1.5,
   };
 
   return (
@@ -1295,6 +1365,135 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
         </div>
       )}
 
+      {/* Full-duplex conversation model (admin only) */}
+      {isAdmin && (
+        <div style={{ ...cardStyle, marginTop: 16 }}>
+          <h3 style={{ fontSize: 16, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 20 }}>🎧</span> {t('realtimeModelSection')}
+            {voiceCfg && (
+              <span style={{ ...tagStyle, background: voiceCfg.hybrid_active ? '#23863622' : '#f0883e22', color: voiceCfg.hybrid_active ? '#3fb950' : '#f0883e' }}>
+                {voiceCfg.hybrid_active ? t('realtimeModelActiveTag') : t('realtimeModelInactiveTag')}
+              </span>
+            )}
+            {voiceCfg && (
+              <span style={{ ...tagStyle, background: '#1f6feb22', color: '#58a6ff' }}>
+                {voiceCfg.source === 'stored' ? t('mailSourceStored') : t('mailSourceEnv')}
+              </span>
+            )}
+          </h3>
+          <div style={{ color: '#888', fontSize: 13, lineHeight: 1.6, marginBottom: 12 }}>
+            {t('realtimeModelDesc')}
+          </div>
+          {voiceLoading ? (
+            <div style={{ color: '#888', fontSize: 13 }}>{t('loading')}</div>
+          ) : (
+            <>
+              {voiceSection === 'realtime' && voiceError && (
+                <div style={{
+                  padding: '8px 12px', marginBottom: 12, borderRadius: 6,
+                  background: '#3a1f1f', border: '1px solid #e5393555', color: '#e57373', fontSize: 12,
+                  display: 'flex', alignItems: 'center', gap: 8,
+                }}>
+                  <span style={{ flex: 1 }}>{voiceError}</span>
+                  <button onClick={() => setVoiceError('')} style={{ background: 'none', border: 'none', color: '#e57373', cursor: 'pointer', fontSize: 13 }}>✕</button>
+                </div>
+              )}
+              {(() => {
+                const hasKey = voiceCfg?.api_key_set || voiceForm.apiKey.trim() !== '';
+                if (!voiceForm.hybrid) return <div style={noticeStyle}>{t('realtimeModelOffHint')}</div>;
+                if (voiceForm.backend === 'local') return <div style={noticeStyle}>{t('realtimeModelLocalHint')}</div>;
+                if (!hasKey || !voiceForm.workspaceId.trim()) return <div style={noticeStyle}>{t('realtimeModelMissingHint')}</div>;
+                return null;
+              })()}
+              <div style={{ marginBottom: 12 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={voiceForm.hybrid}
+                    onChange={e => { setVoiceForm({ ...voiceForm, hybrid: e.target.checked }); setVoiceError(''); }}
+                    style={{ width: 16, height: 16, accentColor: '#1f6feb', cursor: 'pointer' }}
+                  />
+                  <span style={{ color: '#e6edf3', fontSize: 14 }}>{t('realtimeModelEnabled')}</span>
+                </label>
+                <div style={{ color: '#666', fontSize: 12, marginTop: 6 }}>{t('realtimeModelEnabledHint')}</div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
+                <div style={{ flex: 1 }}>
+                  <label style={labelStyle}>{t('realtimeModelName')}</label>
+                  <input
+                    list="realtime-model-presets"
+                    value={voiceForm.asrModel}
+                    onChange={e => updateRealtimeTarget({ asrModel: e.target.value })}
+                    placeholder="qwen3.8-omni-flash-realtime"
+                    style={fieldStyle}
+                  />
+                  <datalist id="realtime-model-presets">
+                    <option value="qwen3.8-omni-flash-realtime" />
+                  </datalist>
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label style={labelStyle}>{t('realtimeVoice')}</label>
+                  <input
+                    value={voiceForm.realtimeVoice}
+                    onChange={e => { setVoiceForm({ ...voiceForm, realtimeVoice: e.target.value }); setVoiceError(''); }}
+                    placeholder="Tina"
+                    style={fieldStyle}
+                  />
+                </div>
+              </div>
+              <div style={{ color: '#666', fontSize: 12, marginBottom: 12 }}>{t('realtimeModelNameHint')}</div>
+              <div style={{ marginBottom: 12 }}>
+                <label style={labelStyle}>{t('voiceApiKey')}</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={voiceForm.apiKey}
+                  onChange={e => { setVoiceForm({ ...voiceForm, apiKey: e.target.value }); setVoiceError(''); }}
+                  placeholder={voiceCfg?.api_key_set ? t('voiceApiKeyKeep') : t('voiceApiKeyPlaceholder')}
+                  style={fieldStyle}
+                />
+              </div>
+              <div style={{ marginBottom: 12 }}>
+                <label style={labelStyle}>{t('voiceWorkspaceId')}</label>
+                <input
+                  value={voiceForm.workspaceId}
+                  onChange={e => updateRealtimeTarget({ workspaceId: e.target.value })}
+                  placeholder="llm-xxxxxxxxxxxx"
+                  style={fieldStyle}
+                />
+                <div style={{ color: '#666', fontSize: 12, marginTop: 6 }}>{t('voiceWorkspaceIdHint')}</div>
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label style={labelStyle}>{t('realtimeEndpoint')}</label>
+                <input
+                  value={voiceForm.asrUrl}
+                  onChange={e => { setVoiceForm({ ...voiceForm, asrUrl: e.target.value }); setVoiceError(''); }}
+                  placeholder={defaultRealtimeUrl(voiceForm.workspaceId, voiceForm.asrModel) || 'wss://{workspace}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime'}
+                  style={fieldStyle}
+                />
+                <div style={{ color: '#666', fontSize: 12, marginTop: 6 }}>{t('realtimeEndpointHint')}</div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <button
+                  onClick={() => saveVoiceConfig('realtime')}
+                  disabled={voiceSaving}
+                  style={{
+                    padding: '8px 20px', borderRadius: 8, border: 'none',
+                    background: voiceSaving ? '#333' : '#1f6feb',
+                    color: '#fff', cursor: voiceSaving ? 'not-allowed' : 'pointer',
+                    fontSize: 14, fontWeight: 500,
+                  }}
+                >
+                  {voiceSaving ? t('saving') : t('save')}
+                </button>
+                {voiceSection === 'realtime' && voiceStatus === 'saved' && <span style={{ color: '#3fb950', fontSize: 13 }}>{t('saved')}</span>}
+                {voiceSection === 'realtime' && voiceStatus === 'error' && <span style={{ color: '#f87171', fontSize: 13 }}>{t('failedToSave')}</span>}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Voice Service Section (admin only) */}
       {isAdmin && (
         <div style={{ ...cardStyle, marginTop: 16 }}>
@@ -1318,7 +1517,7 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
             <div style={{ color: '#888', fontSize: 13 }}>{t('loading')}</div>
           ) : (
             <>
-              {voiceError && (
+              {voiceSection === 'service' && voiceError && (
                 <div style={{
                   padding: '8px 12px', marginBottom: 12, borderRadius: 6,
                   background: '#3a1f1f', border: '1px solid #e5393555', color: '#e57373', fontSize: 12,
@@ -1332,12 +1531,8 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
                 <label style={labelStyle}>{t('voiceBackend')}</label>
                 <select
                   value={voiceForm.backend}
-                  onChange={e => { setVoiceForm({ ...voiceForm, backend: e.target.value }); setVoiceError(''); }}
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
+                  onChange={e => { setVoiceForm({ ...voiceForm, backend: e.target.value as 'cloud' | 'local' }); setVoiceError(''); }}
+                  style={fieldStyle}
                 >
                   <option value="cloud">{t('voiceBackendCloud')}</option>
                   <option value="local">{t('voiceBackendLocal')}</option>
@@ -1348,75 +1543,26 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
               </div>
               {voiceForm.backend === 'cloud' ? (
                 <>
-              <div style={{ marginBottom: 12 }}>
-                <label style={labelStyle}>{t('voiceApiKey')}</label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={voiceForm.apiKey}
-                  onChange={e => { setVoiceForm({ ...voiceForm, apiKey: e.target.value }); setVoiceError(''); }}
-                  placeholder={voiceCfg?.api_key_set ? t('voiceApiKeyKeep') : t('voiceApiKeyPlaceholder')}
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
-                />
-              </div>
-              <div style={{ marginBottom: 12 }}>
-                <label style={labelStyle}>{t('voiceWorkspaceId')}</label>
-                <input
-                  value={voiceForm.workspaceId}
-                  onChange={e => { setVoiceForm({ ...voiceForm, workspaceId: e.target.value }); setVoiceError(''); }}
-                  placeholder="llm-xxxxxxxxxxxx"
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
-                />
-                <div style={{ color: '#666', fontSize: 12, marginTop: 6 }}>{t('voiceWorkspaceIdHint')}</div>
-              </div>
-              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                <div style={{ flex: 1 }}>
-                  <label style={labelStyle}>{t('voiceAsrModel')}</label>
-                  <input
-                    value={voiceForm.asrModel}
-                    onChange={e => { setVoiceForm({ ...voiceForm, asrModel: e.target.value }); setVoiceError(''); }}
-                    placeholder="qwen3.8-omni-flash-realtime"
-                    style={{
-                      width: '100%', padding: '10px 12px', borderRadius: 8,
-                      border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                      fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                    }}
-                  />
-                </div>
+              <div style={noticeStyle}>{t('voiceCloudSharedHint')}</div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
                 <div style={{ flex: 1 }}>
                   <label style={labelStyle}>{t('voiceTtsModel')}</label>
                   <input
                     value={voiceForm.ttsModel}
                     onChange={e => { setVoiceForm({ ...voiceForm, ttsModel: e.target.value }); setVoiceError(''); }}
                     placeholder="qwen-audio-3.1-tts-plus"
-                    style={{
-                      width: '100%', padding: '10px 12px', borderRadius: 8,
-                      border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                      fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                    }}
+                    style={fieldStyle}
                   />
                 </div>
-              </div>
-              <div style={{ marginBottom: 16 }}>
-                <label style={labelStyle}>{t('voiceTtsVoice')}</label>
-                <input
-                  value={voiceForm.ttsVoice}
-                  onChange={e => { setVoiceForm({ ...voiceForm, ttsVoice: e.target.value }); setVoiceError(''); }}
-                  placeholder="longanqian_v3.1"
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
-                />
+                <div style={{ flex: 1 }}>
+                  <label style={labelStyle}>{t('voiceTtsVoice')}</label>
+                  <input
+                    value={voiceForm.ttsVoice}
+                    onChange={e => { setVoiceForm({ ...voiceForm, ttsVoice: e.target.value }); setVoiceError(''); }}
+                    placeholder="longanlingxin_v3.1"
+                    style={fieldStyle}
+                  />
+                </div>
               </div>
                 </>
               ) : (
@@ -1427,11 +1573,7 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
                   value={voiceForm.localAsrUrl}
                   onChange={e => { setVoiceForm({ ...voiceForm, localAsrUrl: e.target.value }); setVoiceError(''); }}
                   placeholder="ws://127.0.0.1:50061/asr"
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
+                  style={fieldStyle}
                 />
               </div>
               <div style={{ marginBottom: 12 }}>
@@ -1440,11 +1582,7 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
                   value={voiceForm.localTtsUrl}
                   onChange={e => { setVoiceForm({ ...voiceForm, localTtsUrl: e.target.value }); setVoiceError(''); }}
                   placeholder="ws://127.0.0.1:50061/tts"
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
+                  style={fieldStyle}
                 />
               </div>
               <div style={{ marginBottom: 16 }}>
@@ -1453,18 +1591,14 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
                   value={voiceForm.localVoice}
                   onChange={e => { setVoiceForm({ ...voiceForm, localVoice: e.target.value }); setVoiceError(''); }}
                   placeholder="0"
-                  style={{
-                    width: '100%', padding: '10px 12px', borderRadius: 8,
-                    border: '1px solid #444', background: '#1a1a1a', color: '#eee',
-                    fontSize: 13, outline: 'none', boxSizing: 'border-box',
-                  }}
+                  style={fieldStyle}
                 />
               </div>
                 </>
               )}
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                 <button
-                  onClick={saveVoiceConfig}
+                  onClick={() => saveVoiceConfig('service')}
                   disabled={voiceSaving}
                   style={{
                     padding: '8px 20px', borderRadius: 8, border: 'none',
@@ -1489,8 +1623,8 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
                     {t('clearStoredVoiceConfig')}
                   </button>
                 )}
-                {voiceStatus === 'saved' && <span style={{ color: '#3fb950', fontSize: 13 }}>{t('saved')}</span>}
-                {voiceStatus === 'error' && <span style={{ color: '#f87171', fontSize: 13 }}>{t('failedToSave')}</span>}
+                {voiceSection === 'service' && voiceStatus === 'saved' && <span style={{ color: '#3fb950', fontSize: 13 }}>{t('saved')}</span>}
+                {voiceSection === 'service' && voiceStatus === 'error' && <span style={{ color: '#f87171', fontSize: 13 }}>{t('failedToSave')}</span>}
               </div>
             </>
           )}

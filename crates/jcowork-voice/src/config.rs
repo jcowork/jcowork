@@ -46,6 +46,19 @@ pub struct VoiceConfig {
     /// JCWORK_VOICE_SPK_THRESHOLD.
     #[serde(default = "default_voiceprint_threshold")]
     pub voiceprint_threshold: f32,
+    /// Hybrid full-duplex foreground mode: Qwen Omni realtime answers
+    /// directly and delegates heavy work to the background engine through
+    /// the daemon's minimal tool surface. When disabled (`JCWORK_VOICE_HYBRID`
+    /// off/0/false), or when cloud/workspace is not configured, or when the
+    /// local backend is selected, voice calls fall back to the legacy
+    /// ASR + agent loop + TTS pipeline.
+    #[serde(default = "default_hybrid")]
+    pub hybrid: bool,
+    /// Voice id for the realtime model's spoken output. Defaults to the
+    /// Qwen3.8-Omni voice `Tina` (legacy Qwen3-Omni voices such as `Cherry`
+    /// are rejected by the 3.8 realtime endpoint).
+    #[serde(default = "default_realtime_voice")]
+    pub realtime_voice: String,
 }
 
 fn default_backend() -> String {
@@ -62,6 +75,12 @@ fn default_local_voice() -> String {
 }
 fn default_voiceprint_threshold() -> f32 {
     0.5
+}
+fn default_hybrid() -> bool {
+    true
+}
+fn default_realtime_voice() -> String {
+    "Tina".to_string()
 }
 
 impl VoiceConfig {
@@ -98,6 +117,14 @@ impl VoiceConfig {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .unwrap_or_else(default_voiceprint_threshold);
+        let hybrid = !matches!(
+            get("JCWORK_VOICE_HYBRID")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("off") | Some("0") | Some("false")
+        );
+        let realtime_voice =
+            get("JCWORK_VOICE_REALTIME_VOICE").unwrap_or_else(default_realtime_voice);
         Self {
             api_key,
             workspace_id,
@@ -111,6 +138,8 @@ impl VoiceConfig {
             local_tts_url,
             local_voice,
             voiceprint_threshold,
+            hybrid,
+            realtime_voice,
         }
     }
 
@@ -133,6 +162,13 @@ impl VoiceConfig {
     /// True when the admin explicitly selected the local backend.
     pub fn prefer_local(&self) -> bool {
         self.backend == "local"
+    }
+
+    /// Full-duplex hybrid foreground (Qwen Omni realtime + daemon) is usable
+    /// only when enabled and the cloud realtime endpoint is configured, and
+    /// the local-only backend is not pinned.
+    pub fn hybrid_enabled(&self) -> bool {
+        self.hybrid && self.cloud_configured() && !self.prefer_local()
     }
 
     /// Workspace-bound Omni realtime endpoint (Beijing region).
@@ -179,6 +215,10 @@ mod tests {
         assert_eq!(cfg.asr_model, "qwen3.8-omni-flash-realtime");
         assert_eq!(cfg.tts_model, "qwen-audio-3.1-tts-plus");
         assert_eq!(cfg.tts_voice, "longanlingxin_v3.1");
+        assert!(cfg.hybrid);
+        assert_eq!(cfg.realtime_voice, "Tina");
+        // Hybrid needs cloud credentials: local-only setups stay legacy.
+        assert!(!cfg.hybrid_enabled());
 
         // Key alone is not enough for the cloud — the Omni endpoint is
         // workspace-bound.
@@ -190,6 +230,7 @@ mod tests {
             ("JCWORK_VOICE_WORKSPACE_ID", "ws-123"),
         ]);
         assert!(cfg.cloud_configured());
+        assert!(cfg.hybrid_enabled());
         assert_eq!(
             cfg.asr_url,
             "wss://ws-123.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"
@@ -262,6 +303,34 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_fallback_switch_and_realtime_voice_override() {
+        let base = [
+            ("DASHSCOPE_API_KEY", "sk-test"),
+            ("JCWORK_VOICE_WORKSPACE_ID", "ws-123"),
+        ];
+        // Disabled via env → legacy pipeline even with cloud configured.
+        for off in ["off", "0", "false", "FALSE"] {
+            let mut pairs = base.to_vec();
+            pairs.push(("JCWORK_VOICE_HYBRID", off));
+            let cfg = resolve_with(&pairs);
+            assert!(!cfg.hybrid, "value {off}");
+            assert!(!cfg.hybrid_enabled());
+        }
+        // Local backend pinned → hybrid inactive even when enabled.
+        let mut pairs = base.to_vec();
+        pairs.push(("JCWORK_VOICE_BACKEND", "local"));
+        let cfg = resolve_with(&pairs);
+        assert!(cfg.hybrid);
+        assert!(!cfg.hybrid_enabled());
+
+        let mut pairs = base.to_vec();
+        pairs.push(("JCWORK_VOICE_REALTIME_VOICE", "Serena"));
+        let cfg = resolve_with(&pairs);
+        assert!(cfg.hybrid_enabled());
+        assert_eq!(cfg.realtime_voice, "Serena");
+    }
+
+    #[test]
     fn stored_json_without_backend_fields_still_parses() {
         // Configs persisted before the local backend existed must keep
         // working: serde defaults fill the new fields.
@@ -270,6 +339,8 @@ mod tests {
         assert_eq!(cfg.backend, "cloud");
         assert_eq!(cfg.local_asr_url, "ws://127.0.0.1:50061/asr");
         assert_eq!(cfg.voiceprint_threshold, 0.5);
+        assert!(cfg.hybrid);
+        assert_eq!(cfg.realtime_voice, "Tina");
         assert!(cfg.cloud_configured());
     }
 }

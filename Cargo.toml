@@ -16,6 +16,7 @@ members = [
     "crates/jcowork-sms",
     "crates/jcowork-mail",
     "crates/jcowork-voice",
+    "crates/jcowork-daemon",
     "crates/jcowork-desktop",
 ]
 
@@ -41,6 +42,7 @@ jcowork-sms = { path = "crates/jcowork-sms" }
 jcowork-mail = { path = "crates/jcowork-mail" }
 jcowork-logs = { path = "crates/jcowork-logs" }
 jcowork-voice = { path = "crates/jcowork-voice" }
+jcowork-daemon = { path = "crates/jcowork-daemon" }
 
 # Email (SMTP) delivery for verification codes
 lettre = { version = "0.11", default-features = false, features = [

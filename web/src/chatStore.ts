@@ -12,7 +12,8 @@ export interface Message {
   streaming?: boolean;
   details?: string;
   images?: string[]; // data URLs of attached images (user messages)
-  kind?: string; // 'image_html' marks assistant messages that deliver converted image HTML
+  kind?: string; // 'image_html' marks assistant messages that deliver converted image HTML; 'task_result' marks persisted background task notices
+  taskId?: string; // background task id for kind === 'task_result'
 }
 
 export interface Conversation {

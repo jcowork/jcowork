@@ -656,6 +656,27 @@ div:hover > .msg-copy-btn {
   background: rgba(79, 140, 255, 0.14);
 }
 
+/* Full-duplex call panel buttons: round, soft lift on hover, press to sink */
+.voice-call-btn {
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.16s ease, filter 0.16s ease, opacity 0.16s ease;
+}
+.voice-call-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  filter: brightness(1.03);
+}
+.voice-call-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.94);
+}
+.voice-call-btn:focus-visible {
+  outline: 2px solid rgba(79, 140, 255, 0.7);
+  outline-offset: 3px;
+}
+.voice-call-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Sidebar nav rows: hover glow + active gradient with an accent edge bar */
 .side-item { transition: background 0.14s ease, box-shadow 0.14s ease; }
 .side-item:hover { background: rgba(79, 140, 255, 0.09) !important; }

@@ -219,6 +219,9 @@ pub struct AppState {
     pub memory_manager: Arc<MemoryManager>,
     pub skill_manager: Arc<SkillManager>,
     pub tool_registry: Arc<ToolRegistry>,
+    /// Daemon coordinator: background task lifecycle, FIFO announcements and
+    /// the minimal foreground tool surface for hybrid voice calls.
+    pub daemon: Arc<jcowork_daemon::Daemon>,
     pub connector_manager: Arc<ConnectorManager>,
     pub user_store: Arc<UserStore>,
     pub log_writer: Arc<LogWriter>,
@@ -867,8 +870,9 @@ async fn ws_upgrade(
     let user_store = state.user_store.clone();
     let data_dir = state.data_dir.clone();
     let llm_router = state.llm_router.clone();
+    let daemon = state.daemon.clone();
     ws.on_upgrade(move |socket| {
-        ws::ws_handler(socket, user_id, conv, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir)
+        ws::ws_handler(socket, user_id, conv, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir, daemon)
     })
 }
 
@@ -906,6 +910,8 @@ async fn voice_config(
         "enabled": cfg.is_configured(),
         "voice": cfg.tts_voice,
         "backend": cfg.backend,
+        "hybrid": cfg.hybrid_enabled(),
+        "realtime_voice": cfg.realtime_voice,
     }))
 }
 

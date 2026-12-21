@@ -425,6 +425,25 @@ async fn main() {
         app_settings.clone(),
     ));
 
+    // ── 13b. Daemon coordinator (background tasks + hybrid voice) ──
+    let daemon = jcowork_daemon::Daemon::new(jcowork_daemon::DaemonDeps {
+        llm_router: llm_router.clone(),
+        tool_registry: tool_registry.clone(),
+        memory_manager: memory_manager.clone(),
+        skill_manager: skill_manager.clone(),
+        log_writer: log_writer.clone(),
+        data_dir: data_dir.clone(),
+        default_model: config.default_model.clone(),
+        task_store: Some(Arc::new(jcowork_storage::BackgroundTaskStore::new(pool.clone()))),
+        background_model: None,
+        executor: None,
+    });
+    let recovered_tasks = daemon.recover_interrupted().await;
+    if recovered_tasks > 0 {
+        info!(count = recovered_tasks, "Marked interrupted background tasks after restart");
+    }
+    let daemon = Arc::new(daemon);
+
     let state = AppState {
         session_manager,
         auth_config,
@@ -434,6 +453,7 @@ async fn main() {
         memory_manager,
         skill_manager,
         tool_registry,
+        daemon,
         connector_manager,
         user_store,
         log_writer,
@@ -577,7 +597,8 @@ async fn main() {
             toggle_quick_panel,
             show_main_window,
             set_quick_expanded,
-            quit_app
+            quit_app,
+            capture_screen_frame
         ])
         .setup(|app| {
             // Floating quick-entry window: frameless, transparent, always on
@@ -802,6 +823,108 @@ fn detect_lan_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     socket.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+/// Capture one compressed JPEG frame of the main display for the full-duplex
+/// call's screen-share stream. WKWebView on macOS does not implement
+/// `getDisplayMedia`, so the call panel routes here instead.
+#[tauri::command]
+async fn capture_screen_frame() -> Result<String, String> {
+    tokio::task::spawn_blocking(capture_screen_frame_blocking)
+        .await
+        .map_err(|e| format!("screen capture task failed: {e}"))?
+}
+
+#[cfg(target_os = "macos")]
+fn capture_screen_frame_blocking() -> Result<String, String> {
+    screen_capture::capture_frame()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_screen_frame_blocking() -> Result<String, String> {
+    Err("SCREEN_DENIED".to_string())
+}
+
+#[cfg(target_os = "macos")]
+mod screen_capture {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub fn capture_frame() -> Result<String, String> {
+        // Screen Recording is a TCC permission: without it screencapture only
+        // returns the desktop wallpaper. Prompt once and tell the UI to show
+        // the "allow in System Settings" guidance.
+        unsafe {
+            if !CGPreflightScreenCaptureAccess() {
+                CGRequestScreenCaptureAccess();
+                return Err("SCREEN_PERMISSION".to_string());
+            }
+        }
+
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        let raw = dir.join(format!("jcowork_screen_{}_{}.jpg", std::process::id(), seq));
+        let out = dir.join(format!("jcowork_screen_{}_{}_s.jpg", std::process::id(), seq));
+        let raw_str = raw.to_string_lossy().to_string();
+        let out_str = out.to_string_lossy().to_string();
+
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "jpg", &raw_str])
+            .status()
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&raw);
+            return Err("SCREEN_PERMISSION".to_string());
+        }
+
+        // Downscale to <=1280px and step the JPEG quality down until the raw
+        // image fits the realtime API's ~190 KB limit (base64 <= 256 KB).
+        let mut best: Option<Vec<u8>> = None;
+        for (max_edge, quality) in [(1280, 60), (1280, 40), (1024, 30), (800, 25)] {
+            let _ = std::fs::remove_file(&out);
+            let sips = std::process::Command::new("/usr/bin/sips")
+                .args([
+                    "-Z",
+                    &max_edge.to_string(),
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    &quality.to_string(),
+                    &raw_str,
+                    "--out",
+                    &out_str,
+                ])
+                .status();
+            if !matches!(sips, Ok(s) if s.success()) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&out) {
+                let small_enough = bytes.len() <= 190 * 1024;
+                best = Some(bytes);
+                if small_enough {
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&raw);
+        let _ = std::fs::remove_file(&out);
+
+        let bytes = best.ok_or_else(|| "screen capture failed".to_string())?;
+        if bytes.len() > 190 * 1024 {
+            return Err("SCREEN_FRAME_TOO_LARGE".to_string());
+        }
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
 }
 
 /// Show a native error dialog and exit.

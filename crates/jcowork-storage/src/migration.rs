@@ -328,6 +328,44 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Daemon background tasks (delegated to the background execution engine).
+    // Live state lives in the daemon; this mirror survives restarts.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS background_tasks (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            conv_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'general',
+            objective TEXT NOT NULL DEFAULT '',
+            context TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            result TEXT NOT NULL DEFAULT '',
+            result_summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            started_at TEXT,
+            finished_at TEXT,
+            announced INTEGER NOT NULL DEFAULT 0,
+            tool_calls INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_background_tasks_conv ON background_tasks(conv_id, created_at)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_background_tasks_user ON background_tasks(user_id, created_at)",
+    )
+    .execute(pool)
+    .await?;
+
     info!("Database migrations completed");
     Ok(())
 }

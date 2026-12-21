@@ -32,6 +32,9 @@ pub(crate) struct UpdateVoiceRequest {
     pub local_asr_url: Option<String>,
     pub local_tts_url: Option<String>,
     pub local_voice: Option<String>,
+    /// Full-duplex hybrid foreground (Qwen realtime + daemon background).
+    pub hybrid: Option<bool>,
+    pub realtime_voice: Option<String>,
 }
 
 /// Redacted view of the live configuration — the API key itself never leaves
@@ -49,6 +52,9 @@ fn voice_config_json(config: &VoiceConfig, source: &str) -> serde_json::Value {
         "local_asr_url": config.local_asr_url,
         "local_tts_url": config.local_tts_url,
         "local_voice": config.local_voice,
+        "hybrid": config.hybrid,
+        "realtime_voice": config.realtime_voice,
+        "hybrid_active": config.hybrid_enabled(),
         "cloud_configured": config.cloud_configured(),
         "enabled": config.is_configured(),
         "source": source,
@@ -137,6 +143,14 @@ pub(crate) async fn update_voice_config(
     if let Some(v) = req.local_voice {
         if !v.trim().is_empty() {
             config.local_voice = v.trim().to_string();
+        }
+    }
+    if let Some(v) = req.hybrid {
+        config.hybrid = v;
+    }
+    if let Some(v) = req.realtime_voice {
+        if !v.trim().is_empty() {
+            config.realtime_voice = v.trim().to_string();
         }
     }
     // Explicit URL overrides win; otherwise keep the URLs in sync with the
