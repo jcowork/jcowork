@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useT } from '../i18n';
 import { ResultMarkdown } from './Schedule';
+import { MarkdownPreview } from './MarkdownPreview';
 import { EditorWithFind } from './EditorWithFind';
 import { loadAccounts } from '../accountStore';
 import { parseDocHash } from '../utils/docUrl';
@@ -30,10 +31,10 @@ export function DocViewer() {
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   // PDFs offer two views: the extracted (parsed) content and the original
-  // file rendered by the platform PDF viewer. `pdfToken` mirrors tokenRef so
+  // file rendered by the platform PDF viewer. `documentToken` mirrors tokenRef so
   // the original-file iframe URL can carry auth once the account resolves.
   const [viewMode, setViewMode] = useState<'parsed' | 'pdf'>('parsed');
-  const [pdfToken, setPdfToken] = useState('');
+  const [documentToken, setDocumentToken] = useState('');
   // Text documents (.md/.txt/.csv/.html) are editable right in the viewer,
   // matching the old Documents-pane editor (commit 29e5e2f).
   const [editing, setEditing] = useState(false);
@@ -63,7 +64,7 @@ export function DocViewer() {
           accounts.find((a) => a.userId === params.userId) || accounts[0];
         if (!account) return; // the needsLogin gate handles this
         tokenRef.current = account.token;
-        setPdfToken(account.token);
+        setDocumentToken(account.token);
       }
       setLoading(true);
       setError('');
@@ -274,7 +275,8 @@ export function DocViewer() {
         setEditDirty(false);
         setSavedFlash(true);
         window.setTimeout(() => setSavedFlash(false), 2000);
-        void load(0);
+        if (isMd) setContent(editContent);
+        else void load(0);
       } else {
         const err = await res.json().catch(() => ({}));
         window.alert(err.error || '保存失败');
@@ -300,14 +302,14 @@ export function DocViewer() {
   const isOwner = loadAccounts().some((a) => a.userId === params.userId);
   const pdfView = isPdf && viewMode === 'pdf';
   const canEdit =
-    !params.pub && isOwner && !error && content !== '' &&
+    !params.pub && isOwner && !error && !loading && (isMd || content !== '') &&
     (isEditableFile || (isPdf && !pdfView));
   // Original-file URL: public docs go through the anonymous public download
   // endpoint; private ones through the workspace download API (token in the
   // query so the iframe request authenticates without headers).
   const pdfUrl = params.pub
     ? `/api/public-users/${encodeURIComponent(params.userId)}/documents/download?path=${encodeURIComponent(params.path)}`
-    : `/api/workspace/download?path=${encodeURIComponent(params.path)}&token=${encodeURIComponent(pdfToken)}`;
+    : `/api/workspace/download?path=${encodeURIComponent(params.path)}&token=${encodeURIComponent(documentToken)}`;
 
   return (
     <div style={{ position: 'fixed', inset: 0, background: '#0d1117', display: 'flex', flexDirection: 'column' }}>
@@ -321,6 +323,11 @@ export function DocViewer() {
           <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#e6edf3' }}>{filename}</div>
           <div className="clamp-1" style={{ fontSize: 11, color: '#777' }}>{params.username}</div>
         </div>
+        {isMd && !params.pub && !error && !needsLogin && (
+          <span role="status" style={{ fontSize: 12, flexShrink: 0, color: editing ? '#e3b341' : '#79baff' }}>
+            {editing ? t('source') : t('preview')}
+          </span>
+        )}
         {isPdf && !editing && (
           <div style={{ display: 'flex', borderRadius: 4, border: '1px solid #555', overflow: 'hidden', flexShrink: 0 }}>
             <button
@@ -359,6 +366,7 @@ export function DocViewer() {
               {saving ? t('loading') : t('save')}
             </button>
             <button
+              disabled={saving}
               onClick={cancelEditing}
               style={{
                 padding: '4px 12px', borderRadius: 6, border: '1px solid #555',
@@ -444,7 +452,7 @@ export function DocViewer() {
         ) : loading && content === '' ? (
           <div style={{ color: '#666', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
         ) : pdfView ? (
-          !params.pub && !pdfToken ? (
+          !params.pub && !documentToken ? (
             <div style={{ color: '#666', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
           ) : (
             <iframe
@@ -464,7 +472,9 @@ export function DocViewer() {
           />
         ) : (
           <div style={{ padding: '16px 16px 32px', flex: 1, minWidth: 0 }}>
-            {isMd || isPresentation ? <ResultMarkdown content={content} /> : (
+            {isMd && !params.pub ? (
+              <MarkdownPreview content={content} filePath={params.path} token={documentToken} />
+            ) : isMd || isPresentation ? <ResultMarkdown content={content} /> : (
               <pre style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: '#c9d1d9', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: "'SF Mono', 'Fira Code', 'Consolas', monospace" }}>
                 {content}
               </pre>

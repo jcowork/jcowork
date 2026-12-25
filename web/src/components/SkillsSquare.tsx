@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import { useT } from '../i18n';
+import KnowledgeBases from './KnowledgeBases';
 import SkillsList from './SkillsList';
 import Connectors from './Connectors';
 
@@ -32,6 +33,7 @@ export default function SkillsSquare({ userId, token }: SkillsSquareProps) {
 
       {/* Single scrolling page: skills on top, connectors below */}
       <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
+        <KnowledgeBases key={userId} token={token} />
         <SkillsList token={token} userId={userId} onCountChange={handleCountChange} />
 
         {/* Connectors section */}

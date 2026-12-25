@@ -288,6 +288,7 @@ async fn main() -> Result<()> {
     }
 
     // Build router
+    router::knowledge::start(state.clone());
     let app = router::build_router(state.clone())
         .layer(CorsLayer::permissive());
 

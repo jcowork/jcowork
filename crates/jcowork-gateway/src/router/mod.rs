@@ -35,6 +35,7 @@ pub(crate) mod providers;
 pub(crate) mod public_users;
 pub(crate) mod rsi;
 pub(crate) mod settings;
+pub mod knowledge;
 pub(crate) mod skills;
 pub(crate) mod upload;
 pub(crate) mod voiceprint_api;
@@ -510,6 +511,8 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/chat", post(chat))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/knowledge", get(knowledge::list).post(knowledge::change))
+        .route("/api/knowledge/upload", post(knowledge::upload))
         .route("/api/skills", get(skills::list_skills))
         .route("/api/skills", post(skills::create_skill))
         .route("/api/skills/all", get(skills::list_all_skills))

@@ -5,55 +5,7 @@ import { useIsNarrow } from '../utils/useIsNarrow';
 import { buildDocUrl, openStandaloneDoc } from '../utils/docUrl';
 import { loadAccounts } from '../accountStore';
 import { EditorWithFind } from './EditorWithFind';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-
-/** Image component that loads images via fetch with Bearer token auth.
- *  Browser <img> tags don't send Authorization headers, so we fetch
- *  the image manually and convert it to a blob URL. */
-function AuthImage({ src, token, alt, ...props }: { src: string; token: string; alt?: string } & React.ImgHTMLAttributes<HTMLImageElement>) {
-  const [blobUrl, setBlobUrl] = useState<string>('');
-  const [error, setError] = useState(false);
-
-  useEffect(() => {
-    if (!src) return;
-    let cancelled = false;
-    fetch(src, { headers: { Authorization: `Bearer ${token}` } })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.blob();
-      })
-      .then(blob => {
-        if (cancelled) return;
-        const url = URL.createObjectURL(blob);
-        setBlobUrl(url);
-        setError(false);
-      })
-      .catch(() => {
-        if (!cancelled) setError(true);
-      });
-    return () => { cancelled = true; };
-  }, [src, token]);
-
-  if (error) {
-    return <span style={{ color: '#666', fontSize: 12 }}>[Image load failed]</span>;
-  }
-
-  return (
-    <img
-      src={blobUrl || undefined}
-      alt={alt || 'Document image'}
-      style={{
-        maxWidth: '100%',
-        height: 'auto',
-        borderRadius: 6,
-        border: '1px solid #333',
-        margin: '12px 0',
-      }}
-      {...props}
-    />
-  );
-}
+import { MarkdownPreview } from './MarkdownPreview';
 
 interface FileEntry {
   name: string;
@@ -326,100 +278,6 @@ export default function Documents({ userId, token }: DocumentsProps) {
     const id = requestAnimationFrame(applyPendingPosition);
     return () => cancelAnimationFrame(id);
   }, [applyPendingPosition, editing, previewContent]);
-
-  // Render document content as styled Markdown. Shared by PDF (extracted
-  // text) and .md file preview. Images are resolved per document type:
-  // PDF images go through the doc/image proxy; markdown relative images
-  // resolve against the workspace download API.
-  const renderMarkdownPreview = (content: string, filePath: string): React.ReactNode => {
-    const isPdf = filePath.toLowerCase().endsWith('.pdf');
-    const fileDir = filePath.includes('/') ? filePath.substring(0, filePath.lastIndexOf('/')) : '';
-    return (
-      <div className="pdf-markdown-preview" style={{
-        fontSize: 14,
-        lineHeight: 1.7,
-        color: '#c9d1d9',
-      }}>
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={{
-            img: ({ node, src, alt, ...props }) => {
-              if (!isPdf && src && (src.startsWith('http') || src.startsWith('data:'))) {
-                // External / inline image: render directly, no auth needed
-                return (
-                  <img src={src} alt={alt || 'Document image'} style={{ maxWidth: '100%', height: 'auto', borderRadius: 6, margin: '12px 0' }} {...props} />
-                );
-              }
-              // PDF: proxy through doc/image endpoint; MD: resolve relative
-              // path against the workspace download API with Bearer token
-              const filename = src ? src.split('/').pop() : '';
-              const url = isPdf
-                ? `/api/workspace/doc/image?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(filename || '')}`
-                : `/api/workspace/download?path=${encodeURIComponent(fileDir && src ? `${fileDir}/${src}` : (src || ''))}`;
-              return <AuthImage src={url} token={token} alt={alt || 'Document image'} {...props} />;
-            },
-            table: ({ children, ...props }) => (
-              <div style={{ overflow: 'auto', border: '1px solid #333', borderRadius: 6, margin: '12px 0' }}>
-                <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 13 }} {...props}>
-                  {children}
-                </table>
-              </div>
-            ),
-            th: ({ children, ...props }) => (
-              <th style={{
-                padding: '6px 12px', borderBottom: '1px solid #333',
-                background: '#161b22', textAlign: 'left', color: '#c9d1d9', fontWeight: 600,
-              }} {...props}>
-                {children}
-              </th>
-            ),
-            td: ({ children, ...props }) => (
-              <td style={{ padding: '4px 12px', borderTop: '1px solid #21262d', color: '#c9d1d9' }} {...props}>
-                {children}
-              </td>
-            ),
-            h1: ({ children, ...props }) => (
-              <h1 style={{ fontSize: 24, fontWeight: 700, color: '#e6edf3', borderBottom: '1px solid #333', paddingBottom: 8, marginTop: 24 }} {...props}>
-                {children}
-              </h1>
-            ),
-            h2: ({ children, ...props }) => (
-              <h2 style={{ fontSize: 20, fontWeight: 600, color: '#e6edf3', borderBottom: '1px solid #333', paddingBottom: 6, marginTop: 20 }} {...props}>
-                {children}
-              </h2>
-            ),
-            h3: ({ children, ...props }) => (
-              <h3 style={{ fontSize: 16, fontWeight: 600, color: '#e6edf3', marginTop: 16 }} {...props}>
-                {children}
-              </h3>
-            ),
-            code: ({ children, ...props }) => (
-              <code style={{ background: '#161b22', padding: '2px 6px', borderRadius: 4, fontSize: '0.9em', color: '#f0883e' }} {...props}>
-                {children}
-              </code>
-            ),
-            pre: ({ children, ...props }) => (
-              <pre style={{ background: '#161b22', padding: 12, borderRadius: 6, overflow: 'auto', fontSize: 13 }} {...props}>
-                {children}
-              </pre>
-            ),
-            blockquote: ({ children, ...props }) => (
-              <blockquote style={{ borderLeft: '3px solid #1f6feb', paddingLeft: 16, margin: '12px 0', color: '#8b949e' }} {...props}>
-                {children}
-              </blockquote>
-            ),
-            a: ({ children, ...props }) => (
-              <a style={{ color: '#58a6ff', textDecoration: 'none' }} {...props}>
-                {children}
-              </a>
-            ),
-          }}
-        >
-          {content}
-        </ReactMarkdown>
-      </div>
-    );
-  };
 
   const isEditableFile = (path: string) => {
     const ext = path.split('.').pop()?.toLowerCase();
@@ -931,7 +789,12 @@ export default function Documents({ userId, token }: DocumentsProps) {
     }
   };
 
-  const downloadFile = (filePath: string) => {
+  const downloadFile = async (filePath: string) => {
+    if (filePath.startsWith('知识库/') && filePath.endsWith('.md')) {
+      const res = await fetch(API_BASE + '/api/workspace/download?path=' + encodeURIComponent(filePath),
+        { headers: { Authorization: 'Bearer ' + token } });
+      if (res.ok) return downloadMarkdown(filePath, await res.text());
+    }
     const a = document.createElement('a');
     a.href = `${API_BASE}/api/workspace/download?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(token)}`;
     a.download = filePath.split('/').pop() || 'file';
@@ -943,7 +806,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
   // so the downloaded .md file is self-contained.
   const downloadMarkdown = async (filePath: string, content: string) => {
     const originalName = filePath.split('/').pop() || 'document';
-    const baseName = originalName.replace(/\.pdf$/i, '');
+    const baseName = originalName.replace(/\.(pdf|md)$/i, '');
 
     // Regex for Markdown images: ![alt](src "title")
     const mdImageRegex = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
@@ -964,7 +827,11 @@ export default function Documents({ userId, token }: DocumentsProps) {
       // Skip already-inlined or external URLs
       if (src.startsWith('data:') || src.startsWith('http://') || src.startsWith('https://')) continue;
       const filename = src.split('/').pop() || '';
-      const imageUrl = `${API_BASE}/api/workspace/doc/image?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(filename)}`;
+      const isMarkdown = filePath.endsWith('.md');
+      if (isMarkdown && !/^media\/[A-Za-z0-9_-]+\.(png|jpg|gif|webp|bmp)$/.test(src)) continue;
+      const imageUrl = isMarkdown
+        ? API_BASE + '/api/workspace/download?path=' + encodeURIComponent(filePath.slice(0, filePath.lastIndexOf('/') + 1) + src)
+        : `${API_BASE}/api/workspace/doc/image?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(filename)}`;
       try {
         const res = await fetch(imageUrl, { headers: { Authorization: `Bearer ${token}` } });
         if (!res.ok) continue;
@@ -972,7 +839,8 @@ export default function Documents({ userId, token }: DocumentsProps) {
         const dataUrl = await new Promise<string>((resolve) => {
           const reader = new FileReader();
           reader.onloadend = () => resolve(reader.result as string);
-          reader.readAsDataURL(blob);
+          const ext = src.split('.').pop();
+          reader.readAsDataURL(isMarkdown ? blob.slice(0, blob.size, 'image/' + (ext === 'jpg' ? 'jpeg' : ext)) : blob);
         });
         // Escape special regex chars in src before replacing
         const escaped = src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1821,14 +1689,14 @@ export default function Documents({ userId, token }: DocumentsProps) {
               ) : previewPath.endsWith('.pdf') ? (
                 // PDF content: render as Markdown with image support
                 <>
-                  {renderMarkdownPreview(previewContent, previewPath)}
+                  {<MarkdownPreview content={previewContent} filePath={previewPath} token={token} />}
                   {previewLoadingMore && (
                     <div style={{ color: '#666', textAlign: 'center', padding: 12 }}>{t('loading')}</div>
                   )}
                 </>
               ) : previewPath.toLowerCase().endsWith('.md') && htmlViewMode === 'preview' ? (
                 // Markdown file: rendered preview (source view falls through to <pre>)
-                renderMarkdownPreview(previewContent, previewPath)
+                <MarkdownPreview content={previewContent} filePath={previewPath} token={token} />
               ) : previewPath.endsWith('.html') && htmlViewMode === 'preview' ? (
                 <iframe
                   ref={htmlFrameRef}

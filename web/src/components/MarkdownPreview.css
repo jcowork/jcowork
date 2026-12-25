@@ -1,0 +1,4 @@
+.pdf-markdown-preview .katex { font-size: 1.09em; }
+.pdf-markdown-preview .katex-display { overflow-x: auto; overflow-y: hidden; padding: .35em 0; }
+.pdf-markdown-preview .katex .base { white-space: nowrap; }
+.pdf-markdown-preview td .katex { white-space: nowrap; }

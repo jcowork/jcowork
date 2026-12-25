@@ -492,6 +492,7 @@ async fn main() {
     }
 
     // ── 14. Build router ──
+    router::knowledge::start(state.clone());
     let app = router::build_router(state.clone()).layer(CorsLayer::permissive());
 
     // ── 14b. Spawn background cron executor ──
