@@ -22,6 +22,7 @@ import {
   touchConversation,
 } from '../chatStore';
 import { parseSegments } from '../utils/genUi';
+import ProjectScope from './ProjectScope';
 import { MicButton, DictationChip } from './MicButton';
 import { useDictation } from '../utils/useDictation';
 
@@ -30,7 +31,7 @@ const invoke = (cmd: string, args?: Record<string, unknown>) =>
   tauri()?.core?.invoke?.(cmd, args)?.catch?.((e: unknown) => console.error(cmd, e));
 
 const EXPANDED_KEY = 'jcowork_quick_expanded';
-const convIdFor = (userId: string) => `quick_${userId}`;
+const projectKey = (userId: string) => `jcowork_quick_project_${userId}`;
 
 function pickAccount(): AuthState | null {
   const accounts = loadAccounts();
@@ -39,8 +40,8 @@ function pickAccount(): AuthState | null {
   return accounts.find((a) => a.userId === active) ?? accounts[0];
 }
 
-function loadMessages(userId: string): Message[] {
-  const conv = loadConversations(userId).find((c) => c.id === convIdFor(userId));
+function loadMessages(userId: string, convId: string): Message[] {
+  const conv = loadConversations(userId).find((c) => c.id === convId);
   return (conv?.messages ?? []).filter((m) => !m.streaming && m.role !== 'system');
 }
 
@@ -70,31 +71,7 @@ function QuickBody({ content, streaming, onOpenMain }: { content: string; stream
 }
 
 export default function QuickPanel() {
-  const t = useT();
-  const isTauri = !!tauri();
   const [account, setAccount] = useState<AuthState | null>(() => pickAccount());
-  const [expanded, setExpanded] = useState(() => localStorage.getItem(EXPANDED_KEY) === '1');
-  const [messages, setMessages] = useState<Message[]>(() => {
-    const a = pickAccount();
-    return a ? loadMessages(a.userId) : [];
-  });
-  const [input, setInput] = useState('');
-  const [connected, setConnected] = useState(false);
-  const [streaming, setStreaming] = useState(false);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [quitArmed, setQuitArmed] = useState(false);
-  // Browser-fallback drag offset (Tauri drags the OS window instead).
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-
-  const wsRef = useRef<WebSocket | null>(null);
-  const mountedRef = useRef(true);
-  const endRef = useRef<HTMLDivElement>(null);
-  const taRef = useRef<HTMLTextAreaElement>(null);
-  const streamingRef = useRef(streaming);
-  streamingRef.current = streaming;
-
-  const userId = account?.userId ?? '';
-  const token = account?.token ?? '';
 
   // Follow login/account changes made in the main window (same origin).
   useEffect(() => {
@@ -107,12 +84,19 @@ export default function QuickPanel() {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
-  // Reload the quick conversation when the account switches.
-  useEffect(() => {
-    setMessages(userId ? loadMessages(userId) : []);
-    setStreaming(false);
-    setStatusMsg('');
-  }, [userId]);
+  return <QuickAccount key={account?.userId} account={account} />;
+}
+
+function QuickAccount({ account }: { account: AuthState | null }) {
+  const userId = account?.userId ?? '';
+  const [project, setProject] = useState(() => userId ? localStorage.getItem(projectKey(userId)) || '' : '');
+  const [expanded, setExpanded] = useState(() => localStorage.getItem(EXPANDED_KEY) === '1');
+  const isTauri = !!tauri();
+  // Keep the original ordinary chat, and one independent thread per project.
+  const convId = (project ? `p_${project}_` : '') + `quick_${userId}`;
+  const draft = useRef('');
+  // Browser-fallback drag offset (Tauri drags the OS window instead).
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
 
   // Sync the OS window size with the persisted shape on first mount.
   useEffect(() => {
@@ -132,14 +116,58 @@ export default function QuickPanel() {
     };
   }, [isTauri]);
 
+  return <QuickSession key={convId} account={account} convId={convId} project={project}
+    expanded={expanded} setExpanded={setExpanded} offset={offset} setOffset={setOffset}
+    initialInput={draft.current} onProjectChange={(id, input) => {
+      draft.current = input;
+      localStorage.setItem(projectKey(userId), id);
+      setProject(id);
+    }} />;
+}
+
+type Offset = { x: number; y: number };
+type SessionProps = {
+  account: AuthState | null;
+  project: string;
+  convId: string;
+  expanded: boolean;
+  setExpanded: (value: boolean) => void;
+  offset: Offset;
+  setOffset: (update: (prev: Offset) => Offset) => void;
+  initialInput: string;
+  onProjectChange: (id: string, input: string) => void;
+};
+
+// Remount the socket, dictation and history together, so late events from an
+// old project cannot be stored under the newly selected conversation.
+function QuickSession({ account, project, convId, expanded, setExpanded, offset, setOffset,
+  initialInput, onProjectChange }: SessionProps) {
+  const t = useT();
+  const isTauri = !!tauri();
+  const userId = account?.userId ?? '';
+  const token = account?.token ?? '';
+  const [messages, setMessages] = useState<Message[]>(() => userId ? loadMessages(userId, convId) : []);
+  const [input, setInput] = useState(initialInput);
+  const [connected, setConnected] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [quitArmed, setQuitArmed] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const retryRef = useRef<number | undefined>(undefined);
+  const endRef = useRef<HTMLDivElement>(null);
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+
   const connect = useCallback(() => {
     if (!userId || !token) return;
     const base = WS_BASE || `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
-    const ws = new WebSocket(`${base}/api/ws?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(convIdFor(userId))}`);
+    const scope = project ? '&project=' + encodeURIComponent(project) : '';
+    const ws = new WebSocket(`${base}/api/ws?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(convId)}${scope}`);
     ws.onopen = () => {
       if (wsRef.current !== ws) { ws.close(); return; }
       setConnected(true);
-      const hist = loadMessages(userId)
+      const hist = loadMessages(userId, convId)
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
         .map((m) => ({ role: m.role, content: m.content, kind: m.kind }));
       if (hist.length > 0) ws.send(JSON.stringify({ type: 'load_history', history: hist }));
@@ -148,9 +176,10 @@ export default function QuickPanel() {
       if (wsRef.current !== ws) return;
       setConnected(false);
       setStreaming(false);
-      if (mountedRef.current) setTimeout(connect, 3000);
+      retryRef.current = window.setTimeout(connect, 3000);
     };
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       let data: any;
       try { data = JSON.parse(event.data); } catch { return; }
       if (data.type === 'text_delta') {
@@ -193,13 +222,13 @@ export default function QuickPanel() {
       }
     };
     wsRef.current = ws;
-  }, [userId, token]);
+  }, [userId, token, convId, project]);
 
   useEffect(() => {
-    mountedRef.current = true;
+    setConnected(false);
     connect();
     return () => {
-      mountedRef.current = false;
+      window.clearTimeout(retryRef.current);
       wsRef.current?.close();
       wsRef.current = null;
     };
@@ -209,8 +238,8 @@ export default function QuickPanel() {
   // chat then also shows up in the main window's history list).
   useEffect(() => {
     if (!userId || streaming) return;
-    updateConvMessages(userId, convIdFor(userId), messages.filter((m) => !m.streaming && m.role !== 'system'));
-  }, [messages, streaming, userId]);
+    updateConvMessages(userId, convId, messages.filter((m) => !m.streaming && m.role !== 'system'));
+  }, [messages, streaming, userId, convId]);
 
   // Stick to the latest content.
   useEffect(() => {
@@ -256,7 +285,8 @@ export default function QuickPanel() {
     const msg: Message = { role: 'user', content, timestamp: Date.now() };
     setMessages((prev) => [...prev, msg]);
     setStreaming(true);
-    touchConversation(userId, convIdFor(userId));
+    updateConvMessages(userId, convId, [...messages.filter(m => !m.streaming && m.role !== 'system'), msg]);
+    touchConversation(userId, convId);
     let model: string | undefined;
     try {
       const saved = localStorage.getItem(`jcowork_model_${userId}`);
@@ -316,7 +346,7 @@ export default function QuickPanel() {
     window.addEventListener('pointerup', up);
   };
 
-  const quickChips = [t('quickChipTodo'), t('quickChipFeed'), t('quickChipSchedule')];
+  const quickChips = project ? ['列出项目知识库中的文档', '总结项目资料的重点'] : [t('quickChipTodo'), t('quickChipFeed'), t('quickChipSchedule')];
 
   const statusDot = (
     <span
@@ -429,6 +459,13 @@ export default function QuickPanel() {
             </div>
           )}
 
+          <div className="qp-scope">
+            <ProjectScope project={project} token={token} conv={convId} visible={expanded}
+              streaming={streaming || dictation.listening} onChange={id => {
+                dictation.endSession();
+                onProjectChange(id, input);
+              }} />
+          </div>
           <div className="qp-composer">
             <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex' }}>
               <textarea

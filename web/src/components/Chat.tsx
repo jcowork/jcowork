@@ -12,6 +12,7 @@ import {
 } from '../chatStore';
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
+import ProjectScope from './ProjectScope';
 import VoiceCall from './VoiceCall';
 import BackgroundTasks from './BackgroundTasks';
 import { formatTaskResultMessage, type BackgroundTask } from '../utils/tasks';
@@ -35,6 +36,7 @@ interface SelectedImage {
 }
 
 interface ChatProps {
+  onProjectChange: (project: string, draft: string) => void;
   userId: string;
   token: string;
   conversationId: string;
@@ -187,10 +189,12 @@ function AssistantBody({ content, streaming, createdAt, busy, onEvent, onReplay 
   );
 }
 
-export default function Chat({ userId, token, conversationId, onConversationsSync, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
+export default function Chat({ userId, token, conversationId, onProjectChange, onConversationsSync, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
   const t = useT();
   const [messages, setMessages] = useState<Message[]>(() => loadMessages(userId, conversationId));
-  const [input, setInput] = useState('');
+  const project = conversationId.startsWith('p_') ? conversationId.split('_')[1] : '';
+  const [input, setInput] = useState(() => sessionStorage.getItem('chatDraft:' + conversationId) || '');
+  useEffect(() => { sessionStorage.removeItem('chatDraft:' + conversationId); }, [conversationId]);
   // Header title: nickname saved in memory wins, else the login username.
   const accountName = useMemo(
     () => loadAccounts().find((a) => a.userId === userId)?.username ?? '',
@@ -198,7 +202,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
   );
   const [nickname, setNickname] = useState('');
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || project) return;
     let cancelled = false;
     (async () => {
       try {
@@ -412,6 +416,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       wsUrl = `${protocol}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(conversationId)}`;
     }
+    if (project) wsUrl += '&project=' + encodeURIComponent(project);
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
@@ -604,6 +609,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
   // Fetch public accounts for @mention autocomplete (token-scoped)
   useEffect(() => {
     let cancelled = false;
+    if (project) return;
     fetch('/api/public-users', {
       headers: { Authorization: `Bearer ${token}` },
     })
@@ -1381,6 +1387,8 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
       )}
 
       <div style={{ padding: voiceOpen ? '12px 16px' : 16, borderTop: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.5)' }}>
+        <ProjectScope project={project} conv={conversationId} token={token} visible={visible}
+          streaming={streaming || voiceOpen} onChange={id => onProjectChange(id, input)} />
         {voiceOpen ? (
           <VoiceCall
             token={token}
@@ -1555,6 +1563,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             ref={attachRef}
             style={{ position: 'relative', display: 'flex', gap: isNarrow ? 0 : 8, alignItems: 'flex-end', flexShrink: 0 }}
           >
+          {!project && <>
           {/* Mobile "+" attach menu */}
           {isNarrow && (
             <>
@@ -1776,6 +1785,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             )}
           </div>
 
+          </>}
           {/* Image attach: gallery input (multi) + camera capture input (mobile menu) */}
           <input
             ref={imageInputRef}
@@ -1793,7 +1803,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
             style={{ display: 'none' }}
             onChange={e => { handleImageFiles(e.target.files); e.target.value = ''; }}
           />
-          {!isNarrow && (
+          {(!isNarrow || project) && (
           <button
             onClick={() => imageInputRef.current?.click()}
             disabled={!connected || streaming}
@@ -1811,7 +1821,7 @@ export default function Chat({ userId, token, conversationId, onConversationsSyn
           )}
 
           {/* Voice call toggle (desktop; mobile lives in the "+" menu) */}
-          {!isNarrow && (
+          {!isNarrow && !project && (
           <button
             onClick={voiceOpen ? closeVoice : openVoice}
             disabled={!connected || (streaming && !voiceOpen)}

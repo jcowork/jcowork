@@ -436,8 +436,9 @@ impl Daemon {
 
     /// Resolve the background model: explicit config → `JCWORK_BACKGROUND_MODEL`
     /// → DeepSeek candidates → deployment default model.
-    pub fn resolve_background_model(&self) -> Option<String> {
-        let router = self.inner.llm_router.read().unwrap();
+    pub fn resolve_background_model(&self,user_id:&str) -> Option<String> {
+        let routers = self.inner.llm_router.read().unwrap();
+        let router=routers.for_user(user_id);
         if let Some(explicit) = &self.inner.background_model {
             if router.get_provider(explicit).is_ok() {
                 return Some(explicit.clone());
@@ -456,7 +457,8 @@ impl Daemon {
         if router.get_provider(&self.inner.default_model).is_ok() {
             return Some(self.inner.default_model.clone());
         }
-        None
+        let fallback = router.default_for(&self.inner.default_model);
+        router.get_provider(&fallback).ok().map(|_|fallback)
     }
 
     // ── Task lifecycle ──────────────────────────────────────────────
@@ -474,7 +476,7 @@ impl Daemon {
             return Err(anyhow!("任务目标不能为空"));
         }
         let model = self
-            .resolve_background_model()
+            .resolve_background_model(user_id)
             .ok_or_else(|| anyhow!("没有可用的后台执行模型，请检查 LLM 提供商配置"))?;
         let id = format!("bg_{}", uuid::Uuid::new_v4().simple());
         let snapshot = TaskSnapshot {

@@ -14,6 +14,7 @@ interface ProviderEntry {
   id: string;
   name: string;
   api_key: string;
+  protocol: 'auto' | 'responses' | 'chat_completions';
   api_key_set: boolean;
   base_url: string;
   default_model: string;
@@ -25,6 +26,7 @@ interface ProviderFormState {
   id: string;
   name: string;
   api_key: string;
+  protocol: 'auto' | 'responses' | 'chat_completions';
   base_url: string;
   default_model: string;
   context_length: number;
@@ -41,6 +43,7 @@ const emptyForm: ProviderFormState = {
   id: '',
   name: '',
   api_key: '',
+  protocol: 'auto',
   base_url: '',
   default_model: '',
   context_length: 128000,
@@ -49,6 +52,7 @@ const emptyForm: ProviderFormState = {
 
 export default function ProviderManager({ token, onClose, onSaved }: ProviderManagerProps) {
   const t = useT();
+  const [presets, setPresets] = useState<ProviderFormState[]>([]);
   const [entries, setEntries] = useState<ProviderEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -62,8 +66,9 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
       headers: { 'Authorization': `Bearer ${token}` },
     })
       .then(r => r.json())
-      .then((data: { entries: ProviderEntry[] }) => {
+      .then((data: { entries: ProviderEntry[]; presets?: ProviderFormState[] }) => {
         setEntries(data.entries || []);
+        setPresets(data.presets || []);
         setLoading(false);
       })
       .catch(() => setLoading(false));
@@ -71,13 +76,19 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
 
   useEffect(() => { loadEntries(); }, [loadEntries]);
 
-  const handleSave = () => {
+  const [failure, setFailure] = useState('');
+  const previous = entries.find(e => e.id === editing?.id);
+  const keepKey = !!previous?.api_key_set && previous.base_url === editing?.base_url;
+  const blocked = saving || !editing?.id || !editing.name || !editing.base_url || !editing.default_model ||
+    (!isLocal && !editing.api_key.trim() && !keepKey);
+  const handleSave = (removeId?: string) => {
     // Build full entries from current list + any edits
     // We send the complete list of entries to the server
-    const entriesToSave = entries.map(e => ({
+    const entriesToSave = entries.filter(e => e.id !== removeId).map(e => ({
       id: e.id,
       name: e.name,
-      api_key: e.api_key || '', // masked keys from GET are not real keys
+      api_key: '', // The server keeps the existing key only for the same account and URL.
+      protocol: e.protocol || 'auto',
       base_url: e.base_url,
       default_model: e.default_model,
       context_length: e.context_length,
@@ -85,14 +96,15 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
     }));
 
     // If we have an unsaved edit, include it
-    if (editing) {
+    if (editing && !removeId) {
       const existingIdx = entriesToSave.findIndex(e => e.id === editing.id);
       if (existingIdx >= 0) {
         entriesToSave[existingIdx] = {
           ...entriesToSave[existingIdx],
           id: editing.id,
           name: editing.name,
-          api_key: editing.api_key, // real key from form
+          protocol: editing.protocol,
+          api_key: isLocal ? '' : editing.api_key, // real key from form
           base_url: editing.base_url,
           default_model: editing.default_model,
           context_length: editing.context_length,
@@ -102,7 +114,8 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
         entriesToSave.push({
           id: editing.id,
           name: editing.name,
-          api_key: editing.api_key,
+          protocol: editing.protocol,
+          api_key: isLocal ? '' : editing.api_key,
           base_url: editing.base_url,
           default_model: editing.default_model,
           context_length: editing.context_length,
@@ -122,7 +135,7 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
       body: JSON.stringify({ entries: entriesToSave }),
     })
       .then(r => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        if (!r.ok) return r.json().then(data => { throw new Error(data.error || t('saveFailed')); });
         return r.json();
       })
       .then(() => {
@@ -132,13 +145,12 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
         onSaved();
         setTimeout(() => setStatus('idle'), 2000);
       })
-      .catch(() => setStatus('error'))
+      .catch(e => { setFailure(e.message); setStatus('error'); })
       .finally(() => setSaving(false));
   };
 
   const handleDelete = (id: string) => {
-    const remaining = entries.filter(e => e.id !== id);
-    setEntries(remaining);
+    handleSave(id);
     setDeleteConfirm(null);
     if (editing?.id === id) setEditing(null);
   };
@@ -148,12 +160,22 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
       id: entry.id,
       name: entry.name,
       api_key: '', // never pre-fill real key
+      protocol: entry.protocol || 'auto',
       base_url: entry.base_url,
       default_model: entry.default_model,
       context_length: entry.context_length,
       models: entry.models.map(m => ({ ...m })),
     });
-    setIsLocal(entry.id === 'llamacpp' || entry.id === 'local' || entry.api_key_set === false);
+    setIsLocal(!entry.api_key_set);
+  };
+
+  const startAstra = () => {
+    const model = { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', context_length: 1050000, vision: true };
+    const existing = entries.find(e => e.id === 'openai-astra');
+    setIsLocal(false);
+    setEditing({ id: 'openai-astra', name: 'OpenAI Astra', base_url: 'https://api.openai.com/v1',
+      default_model: model.id, protocol: 'responses', api_key: '', context_length: model.context_length,
+      models: [model, ...(existing?.models || []).filter(m => m.id !== model.id)] });
   };
 
   const startAdd = () => {
@@ -279,6 +301,18 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
         </div>
 
         <div style={{ padding: 20 }}>
+          <div style={{color:'#acc0d8',fontSize:13,marginBottom:14}}>
+            配置仅供当前账号使用。其他账号需要单独填写 API Key。
+            {!editing && !loading && <button style={{...btnPrimary,marginTop:10,display:'block'}} onClick={startAstra}>配置 GPT-6.3 Astra</button>}
+            {!editing && !loading && <div style={{display:'flex',flexWrap:'wrap',gap:6,marginTop:8}}>
+              {presets.filter(p => !entries.some(e => e.id === p.id)).map(p =>
+                <button key={p.id} style={btnSecondary} onClick={() => {
+                  setEditing({...p, protocol:'auto',api_key:''});
+                  setIsLocal(p.id === 'llamacpp');
+                }}>+ {p.name}</button>)}
+            </div>}
+          </div>
+          {status === 'error' && <div role="alert" style={{color:'#ff987d'}}>{failure}</div>}
           {loading ? (
             <div style={{ color: '#888', textAlign: 'center', padding: 20 }}>{t('loading')}</div>
           ) : entries.length === 0 && !editing ? (
@@ -303,7 +337,7 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
                     <div style={{ flex: 1 }}>
                       <div style={{ fontSize: 14, fontWeight: 500, color: '#eee' }}>
                         {entry.name}
-                        {(entry.api_key_set || entry.base_url) && (
+                        {entry.api_key_set && (
                           <span style={{
                             display: 'inline-block',
                             padding: '1px 6px',
@@ -316,7 +350,7 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
                         )}
                       </div>
                       <div style={{ fontSize: 11, color: '#666', marginTop: 2 }}>
-                        {entry.id} · {entry.models.length} {t('models')} · {formatContext(entry.context_length)} ctx
+                        {entry.id} · {entry.protocol === 'responses' ? 'Responses' : entry.protocol === 'chat_completions' ? 'Chat Completions' : '自动'} · {entry.models.length} {t('models')} · {formatContext(entry.context_length)} ctx
                         {entry.models.some(m => m.vision) && (
                           <span style={{ color: '#58a6ff' }}> · 👁 {entry.models.filter(m => m.vision).length} {t('vision')}</span>
                         )}
@@ -357,6 +391,13 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
                     {entries.find(e => e.id === editing.id) ? t('editProvider') : t('addProvider')}
                   </h4>
 
+                  <label style={labelStyle}>接口协议</label>
+                  <select aria-label="接口协议" style={{...inputStyle, marginBottom:12}} value={editing.protocol}
+                    onChange={e => setEditing({...editing, protocol: e.target.value as ProviderEntry['protocol']})}>
+                    <option value="auto">自动（GPT-6 系列使用 Responses）</option>
+                    <option value="responses">OpenAI Responses · /responses</option>
+                    <option value="chat_completions">OpenAI Chat Completions · /chat/completions</option>
+                  </select>
                   {/* Local provider toggle */}
                   <label style={{
                     display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12,
@@ -399,7 +440,7 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
                         type="password"
                         value={editing.api_key}
                         onChange={e => setEditing({ ...editing, api_key: e.target.value })}
-                        placeholder={t('apiKeyPlaceholder')}
+                        placeholder={keepKey ? '留空保留已保存的密钥' : t('apiKeyPlaceholder')}
                         style={inputStyle}
                       />
                     </div>
@@ -503,12 +544,12 @@ export default function ProviderManager({ token, onClose, onSaved }: ProviderMan
                   <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                     <button onClick={cancelEdit} style={btnSecondary}>{t('cancelProvider')}</button>
                     <button
-                      onClick={handleSave}
-                      disabled={saving || !editing.id || !editing.name || (!isLocal && !editing.api_key)}
+                      onClick={() => handleSave()}
+                      disabled={blocked}
                       style={{
                         ...btnPrimary,
-                        opacity: (saving || !editing.id || !editing.name || (!isLocal && !editing.api_key)) ? 0.5 : 1,
-                        cursor: (saving || !editing.id || !editing.name || (!isLocal && !editing.api_key)) ? 'not-allowed' : 'pointer',
+                        opacity: (blocked) ? 0.5 : 1,
+                        cursor: (blocked) ? 'not-allowed' : 'pointer',
                       }}
                     >
                       {saving ? t('saving') : t('saveProvider')}

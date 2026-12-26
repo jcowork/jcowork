@@ -357,7 +357,7 @@ async fn foreground_policy_and_model_resolution() {
     assert!(prompt.contains("task_status"));
     assert!(prompt.contains("web_search"));
     assert_eq!(
-        daemon.resolve_background_model().as_deref(),
+        daemon.resolve_background_model("u1").as_deref(),
         Some("mock:test-model")
     );
     let texts = serde_json::to_string(&daemon.foreground_tool_schemas(&HashSet::new())).unwrap();

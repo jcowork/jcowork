@@ -1002,7 +1002,8 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
           <div style={{ color: '#888', textAlign: 'center', padding: 20 }}>{t('loadingProviders')}</div>
         ) : providers.length === 0 ? (
           <div style={{ color: '#f87171', textAlign: 'center', padding: 20 }}>
-            No LLM providers registered. Please set API keys in .env
+            当前账号尚未配置模型，请添加自己的 API Key。
+            <button className="tech-btn" style={{marginLeft: 10, padding: '7px 12px'}} onClick={() => setShowProviderManager(true)}>{t('manageProviders')}</button>
           </div>
         ) : (
           <>
@@ -1102,7 +1103,15 @@ export default function Settings({ onClose, userId, token }: SettingsProps) {
             })
               .then(r => r.json())
               .then((data: { providers: ProviderInfo[]; default_model: string }) => {
-                setProviders(data.providers || []);
+                const rows = data.providers || [];
+                setProviders(rows);
+                const provider = rows.find(x => x.id === selectedProvider) ?? rows[0];
+                const model = provider?.models.find(m => provider.id === selectedProvider && m.id === selectedModel)
+                  ?? provider?.models.find(m => provider.id + ':' + m.id === data.default_model) ?? provider?.models[0];
+                setSelectedProvider(provider?.id || '');
+                setSelectedModel(model?.id || '');
+                if (provider && model) saveModel(provider.id, model.id);
+                else localStorage.removeItem(MODEL_KEY);
               })
               .catch(() => {});
           }}

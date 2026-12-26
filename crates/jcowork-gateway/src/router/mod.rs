@@ -35,6 +35,8 @@ pub(crate) mod providers;
 pub(crate) mod public_users;
 pub(crate) mod rsi;
 pub(crate) mod settings;
+mod projects;
+pub use projects::notices::start as start_project_notifications;
 mod device;
 pub mod knowledge;
 pub(crate) mod skills;
@@ -512,6 +514,10 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/chat", post(chat))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/projects", get(projects::list).post(projects::change))
+        .route("/api/projects/directory", get(projects::directory))
+        .route("/api/projects/{id}/drafts", get(knowledge::chat::drafts).post(knowledge::chat::decide))
+        .route("/api/projects/{id}", get(projects::read))
         .route("/api/knowledge", get(knowledge::list).post(knowledge::change))
         .route("/api/knowledge/upload", post(knowledge::upload))
         .route("/api/skills", get(skills::list_skills))
@@ -848,6 +854,12 @@ async fn list_sessions(
     (StatusCode::OK, Json(sessions))
 }
 
+impl AppState {
+    pub fn project_tools(&self, project: String, conv: String) -> Arc<ToolRegistry> {
+        knowledge::chat::registry(self.clone(), project, conv)
+    }
+}
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -859,7 +871,17 @@ async fn ws_upgrade(
     // they survive disconnects and can be re-attached on reconnect.
     let conv = params.get("conv").cloned().unwrap_or_default();
     let default_model = state.default_model.clone();
+    let project = conv.strip_prefix("p_")
+        .and_then(|s| s.split_once('_'))
+        .map(|(id,_)|id.to_owned())
+        .or_else(|| params.get("project").cloned());
+    let scope = project.as_ref().map(|id| (state.clone(), id.clone(), conv.clone()));
     let tool_registry = state.tool_registry.clone();
+    let conv = match project {
+        Some(id) => format!("project:{user_id}:{id}:{conv}"),
+        None if conv.starts_with("project:") => format!("chat:{user_id}:{conv}"),
+        None => conv,
+    };
     let cron_scheduler = state.cron_scheduler.clone();
     let log_writer = state.log_writer.clone();
     let memory_manager = state.memory_manager.clone();
@@ -869,7 +891,7 @@ async fn ws_upgrade(
     let llm_router = state.llm_router.clone();
     let daemon = state.daemon.clone();
     ws.on_upgrade(move |socket| {
-        ws::ws_handler(socket, user_id, conv, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir, daemon)
+        ws::ws_handler(socket, user_id, conv, scope, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir, daemon)
     })
 }
 
@@ -882,8 +904,9 @@ async fn voice_upgrade(
     let user_id = auth_user.user_id;
     // Same conversation key as the text chat so background tasks interoperate.
     let conv = params.get("conv").cloned().unwrap_or_default();
-    ws.on_upgrade(move |socket| {
-        crate::voice::voice_ws_handler(socket, user_id, conv, state)
+    ws.on_upgrade(move |socket| async move {
+        if conv.starts_with("p_") || conv.starts_with("project:") { return; }
+        crate::voice::voice_ws_handler(socket, user_id, conv, state).await
     })
 }
 

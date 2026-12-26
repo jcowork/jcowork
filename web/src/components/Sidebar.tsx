@@ -17,6 +17,7 @@ interface SidebarProps {
   onSettings: () => void;
   onSchedule: () => void;
   onMemory: () => void;
+  onProjects: () => void;
   onSkills: () => void;
   onDocuments: () => void;
   currentView: string;
@@ -41,7 +42,7 @@ interface SidebarProps {
   onToggleRsi?: () => void;
 }
 
-export default function Sidebar({ accounts, activeUserId, streamingAccounts, unreadAccounts, onSwitchAccount, onAddAccount, onRemoveAccount, onLogout, onFeed, onChat, onSettings, onSchedule, onMemory, onSkills, onDocuments, currentView, conversations, activeConvId, onNewChat, onSelectConversation, onDeleteConversation, mobileOpen, onClose, publicUsers, viewingPublicUserId, onOpenPublicUser, isAdmin, onAdminUsers, rsiEnabled, onRsi, onToggleRsi }: SidebarProps) {
+export default function Sidebar({ accounts, activeUserId, streamingAccounts, unreadAccounts, onSwitchAccount, onAddAccount, onRemoveAccount, onLogout, onFeed, onChat, onSettings, onSchedule, onMemory, onProjects, onSkills, onDocuments, currentView, conversations, activeConvId, onNewChat, onSelectConversation, onDeleteConversation, mobileOpen, onClose, publicUsers, viewingPublicUserId, onOpenPublicUser, isAdmin, onAdminUsers, rsiEnabled, onRsi, onToggleRsi }: SidebarProps) {
   const t = useT();
   const [historyOpen, setHistoryOpen] = useState(true);
   // History list shows only the first few chats by default; the rest sit
@@ -103,6 +104,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
     { key: 'feed', label: t('tabFeed') },
     { key: 'chat', label: t('chat') },
     { key: 'documents', label: t('documents') },
+    { key: 'projects', label: t('navProjects') },
     { key: 'schedule', label: t('schedule') },
     { key: 'memory', label: t('navMemo') },
     { key: 'skills', label: t('navSkillsConnectors') },
@@ -118,6 +120,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
     feed: '📰',
     chat: '💬',
     documents: '📁',
+    projects: '🗂️',
     schedule: '📋',
     memory: '🧠',
     skills: '🔌',
@@ -126,7 +129,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
     settings: '⚙️',
   };
 
-  const navHandlers: Record<string, () => void> = { feed: onFeed, chat: onChat, documents: onDocuments, schedule: onSchedule, memory: onMemory, skills: onSkills, rsi: onRsi ?? (() => {}), settings: onSettings, admin: onAdminUsers ?? (() => {}) };
+  const navHandlers: Record<string, () => void> = { feed: onFeed, chat: onChat, documents: onDocuments, projects: onProjects, schedule: onSchedule, memory: onMemory, skills: onSkills, rsi: onRsi ?? (() => {}), settings: onSettings, admin: onAdminUsers ?? (() => {}) };
 
   const handleNav = (key: string) => {
     navHandlers[key]?.();

@@ -287,7 +287,7 @@ pub fn spawn_cron_executor(
             }
 
             let prompt = reminder.prompt.clone().unwrap_or_else(|| reminder.message.clone());
-            let model = reminder.model.clone().unwrap_or(default_model.clone());
+            let model = reminder.model.clone().unwrap_or_else(|| llm_router.read().unwrap().for_user(&user_id).default_for(&default_model));
 
             tracing::info!(
                 cron_job_id = %cron_job_id,
@@ -431,7 +431,7 @@ async fn execute_cron_task(
     // Resolve LLM provider
     let provider = {
         let router = llm_router.read().map_err(|e| format!("Router lock poisoned: {}", e))?;
-        router.get_provider(model).map_err(|e| format!("Unknown provider for model '{}': {}. Check that the provider is configured with a valid API key.", model, e))
+        router.for_user(user_id).get_provider(model).map_err(|e| format!("Unknown provider for model '{}': {}. Check that the provider is configured with a valid API key.", model, e))
     }?;
 
     // Build conversation history

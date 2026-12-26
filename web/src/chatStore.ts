@@ -90,10 +90,10 @@ export function setActiveConvId(userId: string, id: string) {
   } catch {}
 }
 
-export function createConversation(userId: string): { convs: Conversation[]; id: string } {
+export function createConversation(userId: string, project = ''): { convs: Conversation[]; id: string } {
   const convs = loadConversations(userId);
   const conv: Conversation = {
-    id: newConversationId(),
+    id: (project ? 'p_' + project + '_' : '') + newConversationId(),
     title: '',
     messages: [],
     createdAt: Date.now(),

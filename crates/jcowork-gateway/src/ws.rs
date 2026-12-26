@@ -296,6 +296,7 @@ pub async fn ws_handler(
     ws: WebSocket,
     user_id: String,
     conv: String,
+    project: Option<(crate::router::AppState, String, String)>,
     session_manager: Arc<SessionManager>,
     llm_router: Arc<RwLock<LlmRouter>>,
     default_model: String,
@@ -313,12 +314,13 @@ pub async fn ws_handler(
     // Get or create UserActor for this user
     let _actor = session_manager.get(&user_id);
 
+    let scoped = project.is_some();
     // Load user's custom agent identity from memory
-    let custom_identity = agent_loop::load_agent_identity(&memory_manager, &user_id).await;
+    let custom_identity = if scoped { None } else { agent_loop::load_agent_identity(&memory_manager, &user_id).await };
 
     // Load enabled skills and build skill prompt blocks
     let (skill_prompt, enabled_skill_ids) =
-        agent_loop::build_skill_prompt(&memory_manager, &skill_manager, &user_id).await;
+        if scoped { Default::default() } else { agent_loop::build_skill_prompt(&memory_manager, &skill_manager, &user_id).await };
 
     // Conversation history for this connection
     let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
@@ -340,8 +342,12 @@ pub async fn ws_handler(
     let mut delivered_html_messages: Vec<String> = Vec::new();
 
     // System prompt
-    let system_prompt =
-        agent_loop::build_system_prompt_with_identity(custom_identity.as_deref(), &skill_prompt);
+    // Project skills are refreshed per turn, including after switching back from Settings.
+    let system_prompt = if scoped {
+        String::new()
+    } else {
+        agent_loop::build_system_prompt_with_identity(custom_identity.as_deref(), &skill_prompt)
+    };
     history.push(jcowork_llm::provider::ChatMessage {
         role: "system".to_string(),
         content: system_prompt.clone(),
@@ -434,6 +440,10 @@ pub async fn ws_handler(
                             }
                         };
 
+                        if scoped {
+                            input.context_documents = None;
+                            if matches!(input.msg_type.as_deref(), Some("task_cancel" | "task_list")) { continue; }
+                        }
                         // Handle stop signal: abort the running background
                         // task for this conversation (if any).
                         if input.msg_type.as_deref() == Some("stop") {
@@ -668,7 +678,8 @@ pub async fn ws_handler(
                         let user_content = input.content.clone().unwrap_or_default();
 
                         // Resolve model early — image handling needs it too
-                        let model_str = input.model.as_deref().unwrap_or(&default_model);
+                        let account_default = llm_router.read().unwrap().for_user(&user_id).default_for(&default_model);
+                        let model_str = input.model.as_deref().unwrap_or(&account_default);
                         last_chat_model = Some(model_str.to_string());
 
                         // Reject a new task while one is already running for this
@@ -693,9 +704,23 @@ pub async fn ws_handler(
                                 .to_string().into(),
                         )).await;
 
+                        // Use the exact same registry for model schemas and dispatch.
+                        let (turn_prompt, turn_registry) = if let Some((state, id, client_conv)) = &project {
+                            match state.project_turn(&user_id, id, client_conv).await {
+                                Ok(turn) => turn,
+                                Err(e) => {
+                                    let _ = ws_sender.send(Message::Text(
+                                        serde_json::json!({"type":"error","message":e.to_string()}).to_string().into()
+                                    )).await;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            (system_prompt.clone(), tool_registry.clone())
+                        };
                         // Reset system prompt (in case previous message had docs appended)
                         if !history.is_empty() {
-                            history[0].content = system_prompt.clone();
+                            history[0].content = turn_prompt;
                         }
 
                         // Inject live generative-UI state (control values +
@@ -718,7 +743,7 @@ pub async fn ws_handler(
                         let wants_image_html = has_images && user_wants_image_html(&user_content);
                         let native_images = has_images
                             && !wants_image_html
-                            && llm_router.read().map(|r| r.model_supports_vision(model_str)).unwrap_or(false);
+                            && llm_router.read().map(|r| r.for_user(&user_id).model_supports_vision(model_str)).unwrap_or(false);
                         if let Some(imgs) = &input.images {
                             if !imgs.is_empty() && !native_images {
                                 // Live re-check skill enablement and read the skill config
@@ -748,7 +773,8 @@ pub async fn ws_handler(
                                 // The read guard must not live across the awaits below, so both
                                 // outcomes are computed inside the block and handled after it.
                                 let (vision_model, configured_invalid) = {
-                                    let router = llm_router.read().unwrap();
+                                    let routers = llm_router.read().unwrap();
+                                    let router = routers.for_user(&user_id);
                                     match &configured_vl_model {
                                         Some(m) if router.model_supports_vision(m) => (Some(m.clone()), None),
                                         Some(m) => (None, Some(m.clone())),
@@ -774,7 +800,8 @@ pub async fn ws_handler(
                                 };
 
                                 let vision_provider = {
-                                    let router = llm_router.read().unwrap();
+                                    let routers = llm_router.read().unwrap();
+                                    let router = routers.for_user(&user_id);
                                     router.get_provider(&vision_model)
                                 };
                                 let vision_provider = match vision_provider {
@@ -999,7 +1026,8 @@ pub async fn ws_handler(
 
                         // Resolve provider
                         let provider = {
-                            let router = llm_router.read().unwrap();
+                            let routers = llm_router.read().unwrap();
+                            let router = routers.for_user(&user_id);
                             router.get_provider(model_str)
                         };
                         let provider = match provider {
@@ -1021,17 +1049,21 @@ pub async fn ws_handler(
                         };
 
                         // Filter tools by enabled skills
-                        let mut tools = agent_loop::filter_tools_by_skill(&tool_registry.all_schemas(), &enabled_skill_ids);
+                        let mut tools = if scoped {
+                            turn_registry.all_schemas()
+                        } else {
+                            agent_loop::filter_tools_by_skill(&turn_registry.all_schemas(), &enabled_skill_ids)
+                        };
 
                         // ── Public-account @mentions ──
                         // Mentions persist across the conversation: scan every
                         // user message in history (the current one is already
                         // appended) against the list of public accounts.
-                        let public_users: Vec<(String, String)> = user_store
+                        let public_users: Vec<(String, String)> = if scoped { vec![] } else { user_store
                             .list_public_users()
                             .await
                             .map(|users| users.into_iter().map(|u| (u.id, u.username)).collect())
-                            .unwrap_or_default();
+                            .unwrap_or_default() };
                         let mut mentions: Vec<(String, String)> = Vec::new();
                         for m in history.iter().filter(|m| m.role == "user") {
                             for pair in agent_loop::extract_public_mentions(&m.content, &public_users) {
@@ -1068,8 +1100,8 @@ pub async fn ws_handler(
                             model: Some(model_str.to_string()),
                         };
                         // Fetch active reminders/cron jobs for context injection
-                        let active_reminders = cron_scheduler.list_reminders(&user_id).await;
-                        let active_cron_jobs = cron_scheduler.list_cron_jobs(&user_id).await;
+                        let active_reminders = if scoped { vec![] } else { cron_scheduler.list_reminders(&user_id).await };
+                        let active_cron_jobs = if scoped { vec![] } else { cron_scheduler.list_cron_jobs(&user_id).await };
                         let reminder_ctx_msg = agent_loop::build_reminder_context_msg(&active_reminders, &active_cron_jobs);
                         // Merge reminder + mention context into the single
                         // pre_context slot of run_turn.
@@ -1089,7 +1121,7 @@ pub async fn ws_handler(
                         let user_id_task = user_id.clone();
                         let model_task = model_str.to_string();
                         let task_for_spawn = task.clone();
-                        let tool_registry_task = tool_registry.clone();
+                        let tool_registry_task = turn_registry;
                         let log_writer_task = log_writer.clone();
 
                         let join = tokio::spawn(async move {
@@ -1119,7 +1151,7 @@ pub async fn ws_handler(
                                 max_turns: 30,
                                 llm_timeout_secs: 60,
                                 stream_timeout_secs: 120,
-                                tool_timeout_secs: 30,
+                                tool_timeout_secs: if scoped { 125 } else { 30 },
                                 output: &mut sink,
                                 user_id: &user_id_task,
                                 model: &model_task,
@@ -1161,7 +1193,7 @@ pub async fn ws_handler(
                 }
             }
             // ── Reminder notification from CronScheduler ──
-            reminder = reminder_rx.recv() => {
+            reminder = reminder_rx.recv(), if !scoped => {
                 if let Ok(reminder) = reminder {
                     if reminder.user_id == user_id_for_reminder {
                         // Send reminder notification to client
@@ -1199,8 +1231,9 @@ pub async fn ws_handler(
                                 });
 
                                 let provider = {
-                                    let router = llm_router.read().unwrap();
-                                    router.get_provider(&default_model)
+                                    let routers = llm_router.read().unwrap();
+                                    let router = routers.for_user(&user_id);
+                                    router.get_provider(&router.default_for(&default_model))
                                 };
                                 if let Ok(provider) = provider {
                                     let tools = agent_loop::filter_tools_by_skill(

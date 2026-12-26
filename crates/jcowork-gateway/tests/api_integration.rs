@@ -113,6 +113,7 @@ impl router::CaptchaProvider for RecordingCaptcha {
 
 /// Test fixture that sets up a minimal gateway with in-memory SQLite
 struct TestApp {
+    state: AppState,
     _temp_dir: TempDir,
     router: Router,
     token: Option<String>,
@@ -309,9 +310,10 @@ impl TestApp {
             data_dir: data_dir.clone(),
         };
 
-        let router = router::build_router(state);
+        let router = router::build_router(state.clone());
 
         Self {
+            state,
             _temp_dir: temp_dir,
             router,
             token: None,
@@ -5289,4 +5291,457 @@ async fn test_remember_device() {
     assert_eq!(request("GET","/api/profile",&cookie).await.unwrap().status(), StatusCode::OK);
     assert_eq!(request("DELETE","/api/auth/device",&cookie).await.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(request("GET","/api/profile",&cookie).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_project_lifecycle() {
+    let mut app = TestApp::new().await;
+    app.sms_login().await;
+    let url = "/api/projects";
+    let p = json_body(app.make_request("POST", url, Some(json!({
+        "action":"create", "data":{"name":"Release"}
+    }))).await).await;
+    let cmd = json!({"id":p["id"],"rev":1,"action":"task",
+        "data":{"title":"QA","status":"doing","priority":"P1","progress":25}});
+    let saved = json_body(app.make_request("POST", url, Some(cmd.clone())).await).await;
+    assert_eq!(saved["tasks"][0]["progress"],25);
+    assert_eq!(app.make_request("POST",url,Some(cmd)).await.status(),StatusCode::CONFLICT);
+    let path = format!("{url}/{}",p["id"].as_str().unwrap());
+    let (_, other) = app.provision_user().await;
+    assert!(!app.make_request_with_token(Some(&other),"GET",&path,None).await.status().is_success());
+    let mut task = saved["tasks"][0].clone();
+    task["status"] = json!("closed");
+    let closed = json_body(app.make_request("POST",url,Some(json!({
+        "id":p["id"],"rev":2,"action":"task","data":task
+    }))).await).await;
+    assert_eq!(closed["tasks"][0]["progress"],100);
+    assert_eq!(closed["history"].as_array().unwrap().len(),3);
+    let reload = json_body(app.make_request("GET",&path,None).await).await;
+    assert_eq!(closed,reload);
+}
+#[tokio::test]
+async fn project_documents_are_scoped_and_require_confirmation() {
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let root = std::path::Path::new(&app.data_dir)
+        .join(&user)
+        .join("workspace");
+    for base in ["A", "B"] {
+        let dir = root.join("知识库").join(base);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.md"), format!("hello {base}")).unwrap();
+    }
+    let url = "/api/projects";
+    let p = json_body(
+        app.make_request(
+            "POST",
+            url,
+            Some(json!({"action":"create","data":{"name":"Scope"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = p["id"].as_str().unwrap();
+    let cmd = json!({"id":id,"rev":1,"action":"base","data":{"name":"A"}});
+    assert!(app
+        .make_request("POST", url, Some(cmd))
+        .await
+        .status()
+        .is_success());
+    let reg = app.state.project_tools(id.into(), "c1".into());
+    assert_eq!(reg.tool_names(), vec!["project_documents"]);
+    let tool = reg.get("project_documents").unwrap();
+    let ctx = jcowork_tools::base::ToolContext {
+        user_id: user,
+        workspace_root: String::new(),
+        source_root: None,
+        mentioned_public_users: vec![],
+        model: None,
+    };
+    let result = tool
+        .execute(r#"{"action":"search","query":"hello"}"#, &ctx)
+        .await
+        .unwrap();
+    assert!(
+        result.contains("hello A") && !result.contains("hello B"),
+        "{result}"
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("知识库/B"), root.join("知识库/A/link")).unwrap();
+    for path in [
+        "知识库/B/test.md",
+        "知识库/A/../B/test.md",
+        "知识库/A/link/test.md",
+    ] {
+        assert!(tool
+            .execute(&json!({"action":"read","path":path}).to_string(), &ctx)
+            .await
+            .is_err());
+    }
+    let path = "知识库/A/new.md";
+    let drafts = format!("{url}/{id}/drafts");
+    for (action, content) in [
+        ("create", "one"),
+        ("replace", "two"),
+        ("save", "three"),
+        ("delete", ""),
+    ] {
+        let args = json!({"action":action,"path":path,"old":"one","content":content});
+        tool.execute(&args.to_string(), &ctx).await.unwrap();
+        if action == "create" {
+            assert!(!root.join(path).exists())
+        }
+        let data = json_body(
+            app.make_request("GET", &format!("{drafts}?conv=c1"), None)
+                .await,
+        )
+        .await;
+        let key = data["items"][0]["id"].as_str().unwrap();
+        for conv in ["other", "c1"] {
+            let res = app
+                .make_request(
+                    "POST",
+                    &drafts,
+                    Some(json!({"id":key,"conv":conv,"approve":true})),
+                )
+                .await;
+            assert_eq!(res.status().is_success(), conv == "c1");
+        }
+        if action == "delete" {
+            assert!(!root.join(path).exists())
+        } else {
+            assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), content)
+        }
+    }
+    let cmd = json!({"id":id,"rev":2,"action":"unlinkBase","data":{"name":"A"}});
+    assert!(app
+        .make_request("POST", url, Some(cmd))
+        .await
+        .status()
+        .is_success());
+    assert!(tool.execute(r#"{"action":"list"}"#, &ctx).await.is_err());
+}
+#[tokio::test]
+async fn project_skills_follow_account_toggles_without_reconnecting() {
+    use jcowork_tools::{
+        base::ToolContext, bing_search::WebSearchTool, doc_search::DocListTool,
+        excel_db::ExcelDbTool, file_ops::*, shell::ShellTool,
+    };
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let p = json_body(
+        app.make_request(
+            "POST",
+            "/api/projects",
+            Some(json!({"action":"create","data":{"name":"Skills"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = p["id"].as_str().unwrap();
+    let state = &app.state;
+    let tools = &state.tool_registry;
+    tools.register_dynamic(Arc::new(WebSearchTool::default()));
+    tools.register_dynamic(Arc::new(FileReadTool));
+    tools.register_dynamic(Arc::new(FileWriteTool));
+    tools.register_dynamic(Arc::new(FileSearchTool));
+    tools.register_dynamic(Arc::new(ExcelDbTool));
+    tools.register_dynamic(Arc::new(ShellTool::default()));
+    tools.register_dynamic(Arc::new(DocListTool));
+    let ctx = ToolContext {
+        user_id: user.clone(),
+        workspace_root: String::new(),
+        source_root: None,
+        mentioned_public_users: vec![],
+        model: None,
+    };
+    let (_, disabled) = state.project_turn(&user, id, "c").await.unwrap();
+    assert_eq!(disabled.tool_names(), vec!["project_documents"]);
+    let web = state
+        .memory_manager
+        .save(&user, "builtin:web_search", "skill_enabled")
+        .await
+        .unwrap();
+    let (prompt, active) = state.project_turn(&user, id, "c").await.unwrap();
+    assert!(prompt.contains("Web Search & Answer"));
+    assert_eq!(active.tool_names(), vec!["project_documents", "web_search"]);
+    assert!(active
+        .dispatch("web_search", "{}", &ctx)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("query"));
+    assert!(active.dispatch("doc_list", "{}", &ctx).await.is_err());
+    state.memory_manager.delete(&user, &web.id).await.unwrap();
+    let (skill, _) = state
+        .skill_manager
+        .import_thirdparty(
+            &user,
+            "sample",
+            None,
+            "sample manual",
+            Some("skills/sample/SKILL.md"),
+        )
+        .await
+        .unwrap();
+    for name in ["builtin:gen_ui", "builtin:excel_data", skill.id.as_str()] {
+        state
+            .memory_manager
+            .save(&user, name, "skill_enabled")
+            .await
+            .unwrap();
+    }
+    let (prompt, custom) = state.project_turn(&user, id, "c").await.unwrap();
+    assert!(!prompt.contains("Web Search & Answer"));
+    assert!(!custom.has("web_search") && custom.has("excel_db") && !custom.has("shell"));
+    assert_eq!(
+        custom
+            .dispatch("file_read", r#"{"path":"skills/sample/SKILL.md"}"#, &ctx)
+            .await
+            .unwrap(),
+        "sample manual"
+    );
+    assert!(custom
+        .dispatch("file_read", r#"{"path":"private.md"}"#, &ctx)
+        .await
+        .is_err());
+    assert!(custom
+        .dispatch(
+            "excel_db",
+            r#"{"action":"list","db":"知识库/其他/工资"}"#,
+            &ctx
+        )
+        .await
+        .is_err());
+    state
+        .memory_manager
+        .save(&user, "builtin:code_engineer", "skill_enabled")
+        .await
+        .unwrap();
+    let (_, code) = state.project_turn(&user, id, "c").await.unwrap();
+    assert!(code.has("shell"));
+    assert!(code
+        .dispatch(
+            "file_write",
+            r#"{"path":"知识库/其他/说明.md","content":"test"}"#,
+            &ctx
+        )
+        .await
+        .is_err());
+    code.dispatch(
+        "file_write",
+        r#"{"path":"draft.py","content":"hello"}"#,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code.dispatch("file_read", r#"{"path":"draft.py"}"#, &ctx)
+            .await
+            .unwrap(),
+        "hello"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let result = code
+            .dispatch("shell", r#"{"command":"cat draft.py"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(result.contains("hello"), "{result}");
+    }
+    let (other, _) = app.provision_user().await;
+    assert!(state.project_turn(&other, id, "c").await.is_err());
+}
+#[tokio::test]
+async fn provider_keys_are_account_owned_and_survive_edits() {
+    let mut app = TestApp::new().await;
+    let (a, token) = app.provision_user().await;
+    app.token = Some(token);
+    let (b, other) = app.provision_user().await;
+    let mut entry = json!({"id":"openai","name":"Astra","api_key":"example-test-1111","protocol":"responses","base_url":"https://api.openai.com/v1","default_model":"gpt-6.3-astra","context_length":1050000,"models":[]});
+    let save = "/api/providers";
+    let list = "/api/providers/entries";
+    assert!(app
+        .make_request("POST", save, Some(json!({"entries":[entry]})))
+        .await
+        .status()
+        .is_success());
+    let empty = json_body(
+        app.make_request_with_token(Some(&other), "GET", list, None)
+            .await,
+    )
+    .await;
+    assert_eq!(empty["entries"], json!([]));
+    assert!(app
+        .state
+        .llm_router
+        .read()
+        .unwrap()
+        .for_user(&b)
+        .get_provider("openai:gpt-6.3-astra")
+        .is_err());
+    entry["api_key"] = json!("");
+    assert!(!app
+        .make_request_with_token(Some(&other), "POST", save, Some(json!({"entries":[entry]})))
+        .await
+        .status()
+        .is_success());
+    entry["name"] = json!("renamed");
+    assert!(app
+        .make_request("POST", save, Some(json!({"entries":[entry]})))
+        .await
+        .status()
+        .is_success());
+    entry["api_key"] = json!("example-test-2222");
+    assert!(app
+        .make_request_with_token(Some(&other), "POST", save, Some(json!({"entries":[entry]})))
+        .await
+        .status()
+        .is_success());
+    let first = json_body(app.make_request("GET", list, None).await).await;
+    let second = json_body(
+        app.make_request_with_token(Some(&other), "GET", list, None)
+            .await,
+    )
+    .await;
+    assert_eq!(first["entries"][0]["protocol"], "responses");
+    assert!(first["entries"][0]["api_key"]
+        .as_str()
+        .unwrap()
+        .ends_with("1111"));
+    assert!(second["entries"][0]["api_key"]
+        .as_str()
+        .unwrap()
+        .ends_with("2222"));
+    let router = jcowork_llm::LlmRouter::accounts(&app.data_dir);
+    assert!(router
+        .for_user(&a)
+        .model_supports_vision("openai:gpt-6.3-astra"));
+    assert!(router.for_user("nobody").available_providers().is_empty());
+    entry["api_key"] = json!("");
+    entry["base_url"] = json!("https://example.org/v1");
+    assert!(!app
+        .make_request("POST", save, Some(json!({"entries":[entry]})))
+        .await
+        .status()
+        .is_success());
+}
+
+#[tokio::test]
+async fn project_notice_persistence_retry_and_close() {
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let url = "/api/projects";
+    let p = json_body(
+        app.make_request(
+            "POST",
+            url,
+            Some(json!({"action":"create","data":{"name":"Release"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = &p["id"];
+    let add = json!({"id":id,"rev":1,"action":"member","data":{"id":"ou_demo","name":"QA"}});
+    assert!(app
+        .make_request("POST", url, Some(add))
+        .await
+        .status()
+        .is_success());
+    let due = (chrono::Utc::now() + chrono::Duration::days(4))
+        .format("%Y-%m-%d")
+        .to_string();
+    let create = json!({"id":id,"rev":2,"action":"task","data":{"title":"QA","status":"todo","owner":"ou_demo","priority":"P1","due":due}});
+    let saved = json_body(app.make_request("POST", url, Some(create.clone())).await).await;
+    assert_eq!(saved["notification"], "pending"); // no Feishu config in isolated test account
+    assert_eq!(
+        app.make_request("POST", url, Some(create)).await.status(),
+        StatusCode::CONFLICT
+    );
+    let db = &app.user_store;
+    let soon = chrono::Utc::now().timestamp() + 300;
+    let pending = db.ready_project_notices(soon).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].owner, user);
+    assert_eq!(pending[0].kind, "assignment");
+    let at = chrono::NaiveDate::parse_from_str(&due, "%Y-%m-%d")
+        .unwrap()
+        .pred_opt()
+        .unwrap()
+        .and_hms_opt(1, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    assert!(db.ready_project_notices(at - 1).await.unwrap().is_empty());
+    let jobs = db.ready_project_notices(at).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, "reminder");
+    assert!(db.claim_project_notice(&jobs[0].id, at).await.unwrap());
+    assert!(!db.claim_project_notice(&jobs[0].id, at).await.unwrap());
+    let mut t = saved["tasks"][0].clone();
+    t["status"] = json!("closed");
+    assert!(app
+        .make_request(
+            "POST",
+            url,
+            Some(json!({"id":id,"rev":3,"action":"task","data":t}))
+        )
+        .await
+        .status()
+        .is_success());
+    assert!(db.ready_project_notices(at + 120).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn astra_routes_user_requests_to_responses_endpoint() {
+    use axum::{routing::post, Json};
+    use futures::StreamExt;
+    use jcowork_llm::provider::{ChatMessage, FunctionDefinition, ToolDefinition};
+    let api=Router::new().route("/v1/responses",post(|headers:axum::http::HeaderMap,Json(v):Json<serde_json::Value>|async move{
+   assert_eq!(headers["authorization"],"Bearer account-example");
+   assert_eq!(v["model"],"gpt-6.3-astra");
+   assert_eq!(v["input"][0]["content"][1]["type"],"input_image");
+   assert_eq!(v["tools"][0]["name"],"search");
+   assert_eq!(v["store"],false);
+   let output=json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"测试完成"}]}]});
+   if v["stream"]==true{
+      format!("data: {}\n\n",json!({"type":"response.completed","response":output}))
+   }else{output.to_string()}
+ }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    let serve = tokio::spawn(async move { axum::serve(l, api).await.unwrap() });
+    let entry=serde_json::from_value(json!({"id":"openai","name":"OpenAI","api_key":"account-example","base_url":base,"default_model":"gpt-6.3-astra","context_length":1050000,"models":[]})).unwrap();
+    let mut root = jcowork_llm::LlmRouter::new();
+    root.set_account("account", &[entry]);
+    let provider = root
+        .for_user("account")
+        .get_provider("openai:gpt-6.3-astra")
+        .unwrap();
+    let messages = [ChatMessage {
+        role: "user".into(),
+        content: "测试".into(),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        images: Some(vec!["data:image/png;base64,AA==".into()]),
+    }];
+    let tools = [ToolDefinition {
+        r#type: "function".into(),
+        function: FunctionDefinition {
+            name: "search".into(),
+            description: "test".into(),
+            parameters: json!({"type":"object","properties":{}}),
+        },
+    }];
+    let answer = provider.chat(&messages, &tools).await.unwrap();
+    assert_eq!(answer.message.content, "测试完成");
+    let mut stream = provider.chat_stream(&messages, &tools).await.unwrap();
+    assert!(
+        matches!(stream.next().await.unwrap().unwrap(),jcowork_llm::provider::StreamChunk::Delta(s) if s=="测试完成")
+    );
+    serve.abort();
 }

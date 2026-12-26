@@ -915,12 +915,19 @@ html.qp-window .qp-panel {
   flex-shrink: 0;
 }
 
+.qp-scope {
+  padding: 9px 12px 0;
+  max-height: 42%;
+  overflow-y: auto;
+  flex-shrink: 0;
+  border-top: 1px solid rgba(120, 140, 180, 0.16);
+}
+.qp-scope select { min-width: 0; }
 .qp-composer {
   display: flex;
   gap: 8px;
   align-items: flex-end;
-  padding: 10px 12px 12px;
-  border-top: 1px solid rgba(120, 140, 180, 0.16);
+  padding: 0 12px 12px;
   flex-shrink: 0;
 }
 .qp-composer textarea {

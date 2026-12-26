@@ -33,9 +33,11 @@ pub struct ProviderConfig {
 }
 
 /// A provider entry persisted to disk (includes the actual API key).
-/// This is the on-disk format stored in ~/.jcowork/data/providers.json.
+/// Account entries live outside the workspace in <data>/<user>/llm-providers.json.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEntry {
+    #[serde(default)]
+    pub protocol: Protocol,
     pub id: String,
     pub name: String,
     /// The actual API key (stored on disk, never exposed via API responses).
@@ -44,6 +46,22 @@ pub struct ProviderEntry {
     pub default_model: String,
     pub context_length: usize,
     pub models: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Auto,
+    ChatCompletions,
+    Responses,
+}
+
+impl ProviderEntry {
+    pub fn local_endpoint(&self) -> bool {
+        reqwest::Url::parse(&self.base_url)
+            .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    }
 }
 
 /// Provider info for the /api/providers response.
@@ -61,6 +79,7 @@ pub struct ProviderInfo {
 /// - `qwen:qwen-plus`
 /// - `moonshot:kimi-k2.6`
 pub struct LlmRouter {
+    accounts: HashMap<String, Box<Self>>,
     providers: HashMap<String, Arc<dyn LlmProvider>>,
     /// Full provider configs (from providers.json).
     provider_configs: Vec<ProviderConfig>,
@@ -70,9 +89,57 @@ impl LlmRouter {
     /// Create a new empty router.
     pub fn new() -> Self {
         Self {
+            accounts: HashMap::new(),
             providers: HashMap::new(),
             provider_configs: Vec::new(),
         }
+    }
+
+    // Production starts with an empty root. Global providers.json and environment
+    // keys have no verifiable owner, so they are never inherited by an account.
+    pub fn accounts(data_dir: &str) -> Self {
+        let mut result = Self::new();
+        if let Ok(dirs) = std::fs::read_dir(data_dir) {
+            for dir in dirs
+                .flatten()
+                .filter(|x| x.file_type().is_ok_and(|t| t.is_dir()))
+            {
+                let path = dir.path().join("llm-providers.json");
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                if let Ok(entries) = Self::load_entries_from_file(&path.to_string_lossy()) {
+                    result.set_account(&dir.file_name().to_string_lossy(), &entries);
+                }
+            }
+        }
+        result
+    }
+    pub fn set_account(&mut self, user: &str, entries: &[ProviderEntry]) {
+        self.accounts
+            .insert(user.into(), Box::new(Self::rebuild_from_entries(entries)));
+    }
+    pub fn for_user(&self, user: &str) -> &Self {
+        self.accounts.get(user).map(Box::as_ref).unwrap_or(self)
+    }
+    pub fn default_for(&self, preferred: &str) -> String {
+        if self
+            .providers
+            .contains_key(preferred.split_once(':').map_or("openai", |(name, _)| name))
+            && (self.provider_configs.is_empty()
+                || self.provider_configs.iter().any(|c| {
+                    c.models
+                        .iter()
+                        .any(|m| format!("{}:{}", c.id, m.id) == preferred)
+                }))
+        {
+            return preferred.into();
+        }
+        self.provider_configs
+            .iter()
+            .find(|c| self.providers.contains_key(&c.id))
+            .map(|c| format!("{}:{}", c.id, c.default_model))
+            .unwrap_or_else(|| preferred.into())
     }
 
     /// Register a provider with a name.
@@ -135,8 +202,13 @@ impl LlmRouter {
             let base_url = std::env::var(&base_url_env).unwrap_or_else(|_| config.base_url.clone());
 
             let openai_config = OpenAiConfig {
+                protocol: Protocol::Auto,
                 provider_name: config.id.clone(),
-                api_key: if api_key.is_empty() { "unused".to_string() } else { api_key },
+                api_key: if api_key.is_empty() {
+                    "unused".to_string()
+                } else {
+                    api_key
+                },
                 base_url,
                 model: config.default_model.clone(),
                 context_length: config.context_length,
@@ -219,26 +291,34 @@ impl LlmRouter {
     pub fn rebuild_from_entries(entries: &[ProviderEntry]) -> Self {
         let mut router = Self::new();
         // Store ProviderConfig versions for providers_info()
-        router.provider_configs = entries.iter().map(|e| ProviderConfig {
-            id: e.id.clone(),
-            name: e.name.clone(),
-            env_key: String::new(), // not used for file-based entries
-            base_url: e.base_url.clone(),
-            default_model: e.default_model.clone(),
-            context_length: e.context_length,
-            models: e.models.clone(),
-        }).collect();
+        router.provider_configs = entries
+            .iter()
+            .map(|e| ProviderConfig {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                env_key: String::new(), // not used for file-based entries
+                base_url: e.base_url.clone(),
+                default_model: e.default_model.clone(),
+                context_length: e.context_length,
+                models: e.models.clone(),
+            })
+            .collect();
 
         for entry in entries {
             // Skip entries without an API key (unless it's a local provider)
-            if entry.api_key.is_empty() && entry.id != "llamacpp" && entry.id != "local" {
+            if entry.api_key.is_empty() && !entry.local_endpoint() {
                 tracing::warn!(id = %entry.id, "Skipping provider with empty API key");
                 continue;
             }
 
             let openai_config = crate::openai::OpenAiConfig {
+                protocol: entry.protocol,
                 provider_name: entry.id.clone(),
-                api_key: if entry.api_key.is_empty() { "unused".to_string() } else { entry.api_key.clone() },
+                api_key: if entry.api_key.is_empty() {
+                    "unused".to_string()
+                } else {
+                    entry.api_key.clone()
+                },
                 base_url: entry.base_url.clone(),
                 model: entry.default_model.clone(),
                 context_length: entry.context_length,
@@ -264,15 +344,13 @@ impl LlmRouter {
             None => ("openai", model),
         };
 
-        let provider = self
-            .providers
-            .get(provider_name)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!(
-                "Unknown provider '{}'. Available: {}. Set the corresponding API key env var to enable it.",
+        let provider = self.providers.get(provider_name).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "当前账号未配置服务 {}。请在设置 → LLM Provider 中添加自己的 API Key。可用服务：{}",
                 provider_name,
                 self.available_providers().join(", ")
-            ))?;
+            )
+        })?;
 
         if model_name.is_empty() {
             Ok(provider)
@@ -338,18 +416,22 @@ impl LlmRouter {
     /// Get provider info with models for the API.
     /// Returns only registered (active) providers with their available models.
     pub fn providers_info(&self) -> Vec<ProviderInfo> {
-        let mut result: Vec<ProviderInfo> = self.providers.keys().map(|name| {
-            let config = self.provider_configs.iter().find(|c| c.id == *name);
-            let (display_name, models) = match config {
-                Some(c) => (c.name.clone(), c.models.clone()),
-                None => (name.clone(), Vec::new()),
-            };
-            ProviderInfo {
-                id: name.clone(),
-                name: display_name,
-                models,
-            }
-        }).collect();
+        let mut result: Vec<ProviderInfo> = self
+            .providers
+            .keys()
+            .map(|name| {
+                let config = self.provider_configs.iter().find(|c| c.id == *name);
+                let (display_name, models) = match config {
+                    Some(c) => (c.name.clone(), c.models.clone()),
+                    None => (name.clone(), Vec::new()),
+                };
+                ProviderInfo {
+                    id: name.clone(),
+                    name: display_name,
+                    models,
+                }
+            })
+            .collect();
         result.sort_by(|a, b| a.id.cmp(&b.id));
         result
     }
@@ -368,6 +450,7 @@ mod tests {
     fn sample_entries() -> Vec<ProviderEntry> {
         vec![
             ProviderEntry {
+                protocol: Protocol::Auto,
                 id: "moonshot".to_string(),
                 name: "Moonshot".to_string(),
                 api_key: "test-key".to_string(),
@@ -375,21 +458,40 @@ mod tests {
                 default_model: "kimi-k2.7-code".to_string(),
                 context_length: 256000,
                 models: vec![
-                    ModelInfo { id: "kimi-k2.6".to_string(), name: "Kimi K2.6".to_string(), context_length: 256000, vision: true },
-                    ModelInfo { id: "kimi-k3".to_string(), name: "Kimi K3".to_string(), context_length: 256000, vision: true },
-                    ModelInfo { id: "kimi-k2.7-code".to_string(), name: "Kimi K2.7".to_string(), context_length: 256000, vision: false },
+                    ModelInfo {
+                        id: "kimi-k2.6".to_string(),
+                        name: "Kimi K2.6".to_string(),
+                        context_length: 256000,
+                        vision: true,
+                    },
+                    ModelInfo {
+                        id: "kimi-k3".to_string(),
+                        name: "Kimi K3".to_string(),
+                        context_length: 256000,
+                        vision: true,
+                    },
+                    ModelInfo {
+                        id: "kimi-k2.7-code".to_string(),
+                        name: "Kimi K2.7".to_string(),
+                        context_length: 256000,
+                        vision: false,
+                    },
                 ],
             },
             ProviderEntry {
+                protocol: Protocol::Auto,
                 id: "llamacpp".to_string(),
                 name: "Local".to_string(),
                 api_key: String::new(),
                 base_url: "http://localhost:20261/v1".to_string(),
                 default_model: "qwen3.5-35b-a3b".to_string(),
                 context_length: 131072,
-                models: vec![
-                    ModelInfo { id: "qwen3.5-35b-a3b".to_string(), name: "Qwen3.5 35B-A3B".to_string(), context_length: 131072, vision: false },
-                ],
+                models: vec![ModelInfo {
+                    id: "qwen3.5-35b-a3b".to_string(),
+                    name: "Qwen3.5 35B-A3B".to_string(),
+                    context_length: 131072,
+                    vision: false,
+                }],
             },
         ]
     }
@@ -404,8 +506,14 @@ mod tests {
         save_entries_to_file_static(&path, &entries).unwrap();
 
         let loaded = LlmRouter::load_entries_from_file(&path).unwrap();
-        assert!(loaded[0].models[0].vision, "kimi-k2.6 vision should survive save/load");
-        assert!(loaded[0].models[1].vision, "kimi-k3 vision should survive save/load");
+        assert!(
+            loaded[0].models[0].vision,
+            "kimi-k2.6 vision should survive save/load"
+        );
+        assert!(
+            loaded[0].models[1].vision,
+            "kimi-k3 vision should survive save/load"
+        );
         assert!(!loaded[0].models[2].vision);
         assert!(!loaded[1].models[0].vision);
 
@@ -426,9 +534,15 @@ mod tests {
         assert!(!router.model_supports_vision("moonshot:nonexistent"));
 
         // Preferred model is vision-capable → returned as-is
-        assert_eq!(router.find_vision_model("moonshot:kimi-k2.6"), Some("moonshot:kimi-k2.6".to_string()));
+        assert_eq!(
+            router.find_vision_model("moonshot:kimi-k2.6"),
+            Some("moonshot:kimi-k2.6".to_string())
+        );
         // Preferred model is text-only → falls back to the first vision model
-        assert_eq!(router.find_vision_model("moonshot:kimi-k2.7-code"), Some("moonshot:kimi-k2.6".to_string()));
+        assert_eq!(
+            router.find_vision_model("moonshot:kimi-k2.7-code"),
+            Some("moonshot:kimi-k2.6".to_string())
+        );
     }
 
     #[test]
@@ -459,6 +573,9 @@ mod tests {
             }]
         }]"#;
         let entries: Vec<ProviderEntry> = serde_json::from_str(legacy).unwrap();
-        assert!(!entries[0].models[0].vision, "missing vision field must default to false");
+        assert!(
+            !entries[0].models[0].vision,
+            "missing vision field must default to false"
+        );
     }
 }

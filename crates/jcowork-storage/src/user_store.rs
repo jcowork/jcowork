@@ -3,6 +3,7 @@
 //! Uses a dedicated SQLite database (`users.db`) separate from per-user databases.
 //! This allows user lookup before a per-user DB is initialized.
 
+pub mod notices;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteJournalMode, SqliteLockingMode};
@@ -186,7 +187,23 @@ impl UserStore {
             AFTER UPDATE OF password_hash ON users WHEN NEW.password_hash <> OLD.password_hash
             BEGIN DELETE FROM device_sessions WHERE user_id=NEW.id; END")
             .execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS projects (
+            owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            id TEXT NOT NULL, revision INTEGER NOT NULL, summary TEXT NOT NULL,
+            body TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(owner,id)
+        )").execute(&pool).await?;
+        notices::migrate(&pool).await?;
         Ok(Self { pool })
+    }
+
+    pub async fn project_list(&self, user: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT summary FROM projects WHERE owner=? ORDER BY updated_at DESC")
+            .bind(user).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn project_read(&self, user: &str, id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT body FROM projects WHERE owner=? AND id=?")
+            .bind(user).bind(id).fetch_optional(&self.pool).await?)
     }
 
     pub async fn remember_device(&self, user: &str, id: &str, digest: &[u8], version: &str) -> Result<()> {

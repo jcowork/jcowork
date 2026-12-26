@@ -426,7 +426,7 @@ async fn voice_ws_handler_legacy(
 
     // ── Wait for the start message (history + model) ──
     let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
-    let mut model = state.default_model.clone();
+    let mut model = state.llm_router.read().unwrap().for_user(&user_id).default_for(&state.default_model);
     loop {
         match ws_receiver.next().await {
             Some(Ok(Message::Text(text))) => {
@@ -738,7 +738,7 @@ async fn voice_ws_handler_legacy(
                                                 .to_string();
                                             let provider = {
                                                 let router = state.llm_router.read().unwrap();
-                                                router.get_provider(&ev_model)
+                                                router.for_user(&user_id).get_provider(&ev_model)
                                             };
                                             let provider = match provider {
                                                 Ok(p) => p,
@@ -848,7 +848,7 @@ async fn voice_ws_handler_legacy(
                         }
                         let provider = {
                             let router = state.llm_router.read().unwrap();
-                            router.get_provider(&model)
+                            router.for_user(&user_id).get_provider(&model)
                         };
                         let provider = match provider {
                             Ok(p) => p,
@@ -1152,7 +1152,7 @@ async fn voice_ws_handler_legacy(
                             }));
                             let provider = {
                                 let router = state.llm_router.read().unwrap();
-                                router.get_provider(&turn_model)
+                                router.for_user(&user_id).get_provider(&turn_model)
                             };
                             match provider {
                                 Ok(p) => {
@@ -1234,7 +1234,7 @@ async fn hybrid_voice_ws_handler(
 
     // ── Wait for the start message (history + model) ──
     let mut history: Vec<jcowork_llm::provider::ChatMessage> = Vec::new();
-    let mut model = state.default_model.clone();
+    let mut model = state.llm_router.read().unwrap().for_user(&user_id).default_for(&state.default_model);
     loop {
         match ws_receiver.next().await {
             Some(Ok(Message::Text(text))) => {

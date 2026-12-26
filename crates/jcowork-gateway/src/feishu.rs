@@ -160,17 +160,17 @@ pub(crate) async fn feishu_turn(
     // A saved model can become unavailable (provider removed, key revoked).
     // The bot must still answer, so fall back to the deployment default.
     let (model_str, provider) = {
-        let router = state.llm_router.read().unwrap();
+        let routers = state.llm_router.read().unwrap();
+        let router=routers.for_user(user_id);
         match router.get_provider(&preferred) {
             Ok(provider) => (preferred, provider),
-            Err(e) if preferred != state.default_model => {
+            Err(e) => {
                 tracing::warn!(model = %preferred, error = %e, "Saved model unavailable; Feishu turn falls back to the default model");
                 (
-                    state.default_model.clone(),
-                    router.get_provider(&state.default_model)?,
+                    router.default_for(&state.default_model),
+                    router.get_provider(&router.default_for(&state.default_model))?,
                 )
             }
-            Err(e) => return Err(e),
         }
     };
 

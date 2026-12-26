@@ -1,5 +1,7 @@
 //! Per-user knowledge bases live in the workspace. Sync metadata stays outside it.
 mod docx;
+mod skills;
+pub(crate) mod chat;
 use super::{AppState, AuthUser};
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
@@ -261,16 +263,19 @@ fn parse(input: &str, space: bool) -> Result<Source> {
     })
 }
 
-struct Feishu {
-    http: reqwest::Client,
-    base: String,
-    token: String,
+pub(super) struct Feishu {
+    pub(super) http: reqwest::Client,
+    pub(super) base: String,
+    pub(super) token: String,
 }
 impl Feishu {
     async fn connect(state: &AppState, lib: &Library<'_>) -> Result<Self> {
+        Self::for_user(state, lib.user).await
+    }
+    pub(super) async fn for_user(state: &AppState, user: &str) -> Result<Self> {
         let cfg = state
             .feishu_config_store
-            .get_by_user(lib.user)
+            .get_by_user(user)
             .await?
             .context("请先在飞书技能中配置应用凭证")?;
         let token = FeishuClient::new(cfg.app_id, cfg.app_secret)
@@ -287,7 +292,7 @@ impl Feishu {
             token,
         })
     }
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    pub(super) async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let reply: Value = self
             .http
             .get(format!("{}{path}", self.base))
@@ -671,6 +676,17 @@ mod tests {
  let node=if child {json!({"title":"Child","node_token":"c","obj_token":"doc1","obj_type":"docx"})}else{json!({"title":"Parent","node_token":"p","space_id":"42","obj_type":"folder","has_child":true})};
  Json(json!({"code":0,"data":{"items":[node],"has_more":false}}))
  }))
+ .route("/docx/v1/documents/doc1",get(||async{Json(json!({"code":0,"data":{"document":{"revision_id":7}}}))}))
+ .route("/docx/v1/documents/doc1/blocks/root/children",axum::routing::post(|Query(q):Query<BTreeMap<String,String>>,Json(body):Json<Value>|async move{
+    assert_eq!(q["document_revision_id"],"7");
+    assert_eq!(body["children"][0]["text"]["elements"][0]["text_run"]["content"],"追加段落");
+    Json(json!({"code":0}))
+ }))
+ .route("/docx/v1/documents/doc1/blocks/batch_update",axum::routing::patch(|Query(q):Query<BTreeMap<String,String>>,Json(body):Json<Value>|async move{
+    assert_eq!(q["document_revision_id"],"7");
+    assert_eq!(body["requests"],json!([{"block_id":"text","update_text_elements":{"elements":[{"text_run":{"content":"新版 | <hi>"}}]}}]));
+    Json(json!({"code":0}))
+ }))
  .route("/docx/v1/documents/doc1/blocks",get(move ||async move{
  Json(json!({"code":0,"data":{"items":[
  {"block_id":"root","block_type":1,"children":["table","img","formula","board"]},
@@ -734,6 +750,14 @@ mod tests {
             );
         }
         assert!(api.walk(&lib, "Team", &mut s).await?.contains("更新 0"));
+        let path=&s.files["c"];
+        let dir=path.rsplit_once('/').unwrap().0;
+        let before=fs::read_to_string(lib.root().join(path)).await?;
+        let after=before.replace("revision2","新版");
+        api.patch_text(&lib,dir,"doc1","Child",before.as_bytes(),&after).await?;
+        api.patch_text(&lib,dir,"doc1","Child",before.as_bytes(),&format!("{before}\n追加段落\n")).await?;
+        revision.store(3,Ordering::Relaxed);
+        assert!(api.patch_text(&lib,dir,"doc1","Child",before.as_bytes(),&after).await.is_err());
         task.abort();
         Ok(())
     }

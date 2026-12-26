@@ -92,23 +92,6 @@ fn load_env_from_resources() {
     let _ = dotenvy::dotenv();
 }
 
-/// Find providers.json — first in resource dir, then standard paths.
-fn find_providers_json() -> Option<String> {
-    if let Some(res_dir) = resolve_resource_dir() {
-        let path = res_dir.join("providers.json");
-        if path.exists() {
-            return path.to_str().map(|s| s.to_string());
-        }
-    }
-    // Fallback: check standard paths
-    for p in &["providers.json", "config/providers.json"] {
-        if std::path::Path::new(p).exists() {
-            return Some(p.to_string());
-        }
-    }
-    None
-}
-
 /// Set JCWORK_WEB_DIR to the bundled frontend resources so the Axum server
 /// can find the static files when running from the app bundle.
 fn set_web_dir_from_resources() {
@@ -206,79 +189,7 @@ async fn main() {
     }
 
     // ── 5. Initialize LLM router ──
-    let llm_router = match find_providers_json() {
-        Some(path) => {
-            info!(path = %path, "Loading providers.json from resource path");
-            match jcowork_llm::LlmRouter::from_env_with_config_path(Some(&path)) {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(error = %e, "Failed to load providers from {}, using empty router", path);
-                    jcowork_llm::LlmRouter::new()
-                }
-            }
-        }
-        None => {
-            warn!("providers.json not found, using empty LLM router");
-            jcowork_llm::LlmRouter::new()
-        }
-    };
-    info!(
-        providers = ?llm_router.available_providers(),
-        "LLM providers registered"
-    );
-
-    // Migrate providers to persistent file on first run (same as server)
-    let providers_file = jcowork_llm::LlmRouter::providers_file_path(&data_dir);
-    if !std::path::Path::new(&providers_file).exists() {
-        // Load bundled providers.json from Tauri resources
-        let bundled_configs = find_providers_json()
-            .and_then(|path| jcowork_llm::LlmRouter::load_provider_configs_from_path(&path).ok())
-            .unwrap_or_default();
-
-        let entries: Vec<jcowork_llm::ProviderEntry> = bundled_configs.into_iter().map(|c| {
-            let api_key = if c.env_key.is_empty() {
-                String::new()
-            } else {
-                std::env::var(&c.env_key).unwrap_or_default()
-            };
-            let base_url_env = format!("{}_BASE_URL", c.id.to_uppercase());
-            let base_url = std::env::var(&base_url_env).unwrap_or_else(|_| c.base_url.clone());
-            jcowork_llm::ProviderEntry {
-                id: c.id,
-                name: c.name,
-                api_key,
-                base_url,
-                default_model: c.default_model,
-                context_length: c.context_length,
-                models: c.models,
-            }
-        }).collect();
-
-        if !entries.is_empty() {
-            if let Err(e) = jcowork_llm::LlmRouter::save_entries_to_file(&providers_file, &entries) {
-                warn!(error = %e, "Failed to save initial providers to file");
-            } else {
-                info!(path = %providers_file, count = entries.len(), "Migrated providers to persistent file");
-            }
-        }
-    }
-
-    // Load router from persistent file if available
-    let llm_router = if std::path::Path::new(&providers_file).exists() {
-        match jcowork_llm::LlmRouter::load_entries_from_file(&providers_file) {
-            Ok(entries) => {
-                let router = jcowork_llm::LlmRouter::rebuild_from_entries(&entries);
-                info!(providers = ?router.available_providers(), "LLM router loaded from persistent file");
-                router
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to load from providers file, using env-based router");
-                llm_router
-            }
-        }
-    } else {
-        llm_router
-    };
+    let llm_router = jcowork_llm::LlmRouter::accounts(&data_dir);
 
     // ── 6. Initialize memory provider (SQLite) ──
     let db_path = format!("{}/jcowork.db", data_dir);
@@ -493,6 +404,7 @@ async fn main() {
 
     // ── 14. Build router ──
     router::knowledge::start(state.clone());
+    router::start_project_notifications(state.clone());
     let app = router::build_router(state.clone()).layer(CorsLayer::permissive());
 
     // ── 14b. Spawn background cron executor ──

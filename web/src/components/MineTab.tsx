@@ -3,16 +3,18 @@ import { useT } from '../i18n';
 interface MineTabProps {
   username: string;
   onMemory: () => void;
+  onProjects: () => void;
   onSkills: () => void;
   onSettings: () => void;
 }
 
 /** Mobile "我的" tab: memory memo, skills & connectors, settings. */
-export default function MineTab({ username, onMemory, onSkills, onSettings }: MineTabProps) {
+export default function MineTab({ username, onMemory, onProjects, onSkills, onSettings }: MineTabProps) {
   const t = useT();
 
   const items = [
     { icon: '🧠', label: t('navMemo'), onClick: onMemory },
+    { icon: '🗂️', label: t('navProjects'), onClick: onProjects },
     { icon: '🔌', label: t('navSkillsConnectors'), onClick: onSkills },
     { icon: '⚙️', label: t('navSettings'), onClick: onSettings },
   ];

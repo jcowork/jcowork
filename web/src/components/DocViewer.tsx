@@ -247,7 +247,7 @@ export function DocViewer() {
     setEditDirty(false);
   };
   
-  const saveEdit = async () => {
+  const saveEdit = async (confirmFeishu = false): Promise<void> => {
     if (!params || saving) return;
     setSaving(true);
     try {
@@ -268,7 +268,7 @@ export function DocViewer() {
               Authorization: `Bearer ${tokenRef.current}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ path: params.path, content: editContent }),
+            body: JSON.stringify({ path: params.path, content: editContent, confirm_feishu: confirmFeishu, original: confirmFeishu ? content : undefined }),
           });
       if (res.ok) {
         setEditing(false);
@@ -279,6 +279,10 @@ export function DocViewer() {
         else void load(0);
       } else {
         const err = await res.json().catch(() => ({}));
+        if (err.error === 'feishu_confirmation_required' && !confirmFeishu) {
+          if (window.confirm('保存将修改飞书原文并同步到本地，是否继续？')) await saveEdit(true);
+          return;
+        }
         window.alert(err.error || '保存失败');
       }
     } catch {

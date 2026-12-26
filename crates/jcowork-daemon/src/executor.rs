@@ -179,7 +179,7 @@ impl BackgroundExecutor for InProcessAgentExecutor {
     ) -> Result<ExecutionOutcome> {
         let provider = {
             let router = self.llm_router.read().unwrap();
-            router.get_provider(&req.model)?
+            router.for_user(&req.user_id).get_provider(&req.model)?
         };
 
         let custom_identity =

@@ -199,6 +199,9 @@ pub(crate) async fn download_workspace_file(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SaveFileRequest {
+    original: Option<String>,
+    #[serde(default)]
+    confirm_feishu: bool,
     path: String,
     content: String,
 }
@@ -211,6 +214,13 @@ pub(crate) async fn save_workspace_file(
     let workspace_root = format!("{}/{}/workspace", state.data_dir, auth_user.user_id);
     let store = FileStore::new(&workspace_root);
 
+    if body.path.starts_with("知识库/") {
+        match super::knowledge::chat::editor(&state, &auth_user.user_id, &body.path, &body.content, body.original.as_deref(), body.confirm_feishu).await {
+            Ok(true) => return (StatusCode::OK, Json(serde_json::json!({"ok":true,"synced":true}))).into_response(),
+            Err(e) => return (StatusCode::CONFLICT, Json(serde_json::json!({"error":e.to_string()}))).into_response(),
+            Ok(false) => (),
+        }
+    }
     match store.write_file(&body.path, &body.content).await {
         Ok(_) => {
             // Index the saved content so a document created in the editor is

@@ -15,6 +15,7 @@ use crate::provider::{
 /// Configuration for the OpenAI-compatible provider.
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
+    pub protocol: crate::router::Protocol,
     pub api_key: String,
     pub base_url: String,
     pub model: String,
@@ -30,6 +31,7 @@ pub struct OpenAiConfig {
 impl Default for OpenAiConfig {
     fn default() -> Self {
         Self {
+            protocol: Default::default(),
             api_key: String::new(),
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o".to_string(),
@@ -54,6 +56,18 @@ impl OpenAiProvider {
         Self { client, config }
     }
 
+    fn responses(&self)->bool{
+        use crate::router::Protocol;
+        match self.config.protocol{
+            Protocol::Responses=>true,
+            Protocol::ChatCompletions=>false,
+            Protocol::Auto=>self.config.model.starts_with("gpt-6") || self.config.base_url.ends_with("/responses"),
+        }
+    }
+    fn endpoint(&self)->String{
+        let root=self.config.base_url.trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/responses");
+        format!("{root}/{}",if self.responses(){"responses"}else{"chat/completions"})
+    }
     /// Build the request body.
     fn build_request_body(
         &self,
@@ -61,6 +75,7 @@ impl OpenAiProvider {
         tools: &[ToolDefinition],
         stream: bool,
     ) -> serde_json::Value {
+        if self.responses(){return crate::responses::request(&self.config.model,messages,tools,stream)}
         // Serialize messages, expanding image attachments into OpenAI
         // multimodal content parts (text + image_url) when present.
         let messages_json: Vec<serde_json::Value> = messages
@@ -69,6 +84,7 @@ impl OpenAiProvider {
                 let mut v = serde_json::to_value(m).unwrap_or_default();
                 if let Some(obj) = v.as_object_mut() {
                     obj.remove("images");
+                    if m.reasoning_content.as_deref().is_some_and(|s|s.starts_with("responses:")){obj.remove("reasoning_content");}
                 }
                 if let Some(images) = m.images.as_ref().filter(|imgs| !imgs.is_empty()) {
                     let mut parts = vec![serde_json::json!({
@@ -214,7 +230,7 @@ impl LlmProvider for OpenAiProvider {
         tools: &[ToolDefinition],
     ) -> Result<ChatResponse> {
         let body = self.build_request_body(messages, tools, false);
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = self.endpoint();
 
         let resp = self
             .client
@@ -232,6 +248,7 @@ impl LlmProvider for OpenAiProvider {
             anyhow::bail!("LLM API error {}: {}", status, text);
         }
 
+        if self.responses(){return crate::responses::parse(&resp.json().await?)}
         let completion: ChatCompletionResponse =
             resp.json().await.context("Failed to parse chat response")?;
 
@@ -279,7 +296,7 @@ impl LlmProvider for OpenAiProvider {
         tools: &[ToolDefinition],
     ) -> Result<ChatStream> {
         let body = self.build_request_body(messages, tools, true);
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = self.endpoint();
 
         let resp = self
             .client
@@ -297,6 +314,7 @@ impl LlmProvider for OpenAiProvider {
             anyhow::bail!("LLM API error {}: {}", status, text);
         }
 
+        if self.responses(){return Ok(crate::responses::stream(resp.bytes_stream()))}
         let stream = parse_sse_stream(resp.bytes_stream());
         Ok(Box::pin(stream))
     }
@@ -457,6 +475,7 @@ mod tests {
 
     fn provider(include_usage: bool) -> OpenAiProvider {
         OpenAiProvider::new(OpenAiConfig {
+            protocol: Default::default(),
             api_key: "test-key".to_string(),
             base_url: "http://localhost:1/v1".to_string(),
             model: "test-model".to_string(),

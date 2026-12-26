@@ -398,6 +398,22 @@ impl Feishu {
         warnings: &mut Vec<String>,
         counts: &mut BTreeMap<String, usize>,
     ) -> Result<Vec<u8>> {
+        Ok(self
+            .document(lib, dir, token, title, warnings, counts, "-1")
+            .await?
+            .output(title)?
+            .into_bytes())
+    }
+    async fn document(
+        &self,
+        lib: &Library<'_>,
+        dir: &str,
+        token: &str,
+        title: &str,
+        warnings: &mut Vec<String>,
+        counts: &mut BTreeMap<String, usize>,
+        revision: &str,
+    ) -> Result<Document> {
         let mut doc = Document {
             blocks: Map::new(),
             images: BTreeMap::new(),
@@ -405,7 +421,7 @@ impl Feishu {
         let mut page = String::new();
         let mut pages = HashSet::new();
         loop {
-            let mut q = vec![("page_size", "500"), ("document_revision_id", "-1")];
+            let mut q = vec![("page_size", "500"), ("document_revision_id", revision)];
             if !page.is_empty() {
                 q.push(("page_token", &page))
             }
@@ -479,13 +495,190 @@ impl Feishu {
             }
             warnings.extend(missing.into_values());
         }
-        let body = doc.children(root, false, 0)?;
+        Ok(doc)
+    }
+}
+
+impl Document {
+    fn output(&self, title: &str) -> Result<String> {
+        let root = self
+            .blocks
+            .values()
+            .find(|b| b["block_type"] == 1 || b["page"].is_object())
+            .context("缺少文档根节点")?;
+        let body = self.children(root, false, 0)?;
         let heading = inline(&root["page"], false);
         let heading = if heading.is_empty() {
             text(title, false)
         } else {
             heading
         };
-        Ok(format!("# {heading}\n\n{body}\n").into_bytes())
+        Ok(format!("# {heading}\n\n{body}\n"))
+    }
+
+    // Only accept a patch if rendering it reproduces the exact requested Markdown.
+    fn changes(&mut self, title: &str, original: &str, target: &str) -> Result<Vec<Value>> {
+        ensure!(
+            self.output(title)? == original,
+            "飞书原文已有变化，请先同步并重新编辑"
+        );
+        let mut changed = BTreeMap::new();
+        let mut expected = original.to_owned();
+        ensure!(
+            original.lines().count() == target.lines().count(),
+            "新增或删除段落请在飞书中操作"
+        );
+        for (line, (old, new)) in original.lines().zip(target.lines()).enumerate() {
+            if old == new {
+                continue;
+            }
+            let mut lines: Vec<_> = expected.split('\n').collect();
+            lines[line] = new;
+            let next = lines.join("\n");
+            let mut found = false;
+            let mut attempts = 0;
+            'blocks: for key in self.blocks.keys().cloned().collect::<Vec<_>>() {
+                let block = self.blocks[&key].clone();
+                for (ty, obj) in block.as_object().context("无效内容块")? {
+                    for (i, el) in array(obj, "elements").iter().enumerate() {
+                        let raw = field(&el["text_run"], "content");
+                        if raw.is_empty() || raw.contains('\n') {
+                            continue;
+                        }
+                        for html in [false, true] {
+                            let fragment = text(raw, html);
+                            for (start, _) in old.match_indices(&fragment) {
+                                let end = start + fragment.len();
+                                let Some(replacement) = new
+                                    .strip_prefix(&old[..start])
+                                    .and_then(|v| v.strip_suffix(&old[end..]))
+                                else {
+                                    continue;
+                                };
+                                attempts += 1;
+                                ensure!(attempts <= 128, "无法唯一定位修改位置，请在飞书中编辑");
+                                let mut plain = String::new();
+                                let mut chars = replacement.chars();
+                                while let Some(c) = chars.next() {
+                                    if !html && c == '\\' {
+                                        plain.push(chars.next().context("转义字符不完整")?)
+                                    } else {
+                                        plain.push(c)
+                                    }
+                                }
+                                let plain = plain
+                                    .replace("&lt;", "<")
+                                    .replace("&gt;", ">")
+                                    .replace("&quot;", "\"")
+                                    .replace("&amp;", "&");
+                                let mut candidate = block.clone();
+                                candidate[ty]["elements"][i]["text_run"]["content"] = json!(plain);
+                                self.blocks.insert(key.clone(), candidate);
+                                if self.output(title)? == next {
+                                    changed.insert(key.clone(), ty.clone());
+                                    found = true;
+                                    break 'blocks;
+                                }
+                                self.blocks.insert(key.clone(), block.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ensure!(
+                found,
+                "该修改涉及格式、结构或多个文本片段，请分次编辑或在飞书中修改"
+            );
+            expected = next;
+            ensure!(changed.len() <= 50, "请分批修改文档");
+        }
+        ensure!(expected == target, "请保留原文换行和格式");
+        Ok(changed.into_iter().map(|(key,ty)|json!({"block_id":key,"update_text_elements":{"elements":self.blocks[&key][&ty]["elements"]}})).collect())
+    }
+}
+impl Feishu {
+    pub(super) async fn patch_text(
+        &self,
+        lib: &Library<'_>,
+        dir: &str,
+        token: &str,
+        title: &str,
+        before: &[u8],
+        content: &str,
+    ) -> Result<()> {
+        let path = format!("/docx/v1/documents/{}", id(token)?);
+        let info = self.get(&path, &[]).await?;
+        let rev = info["document"]["revision_id"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .context("无法确认飞书版本")?
+            .to_string();
+        let mut doc = self
+            .document(
+                lib,
+                dir,
+                token,
+                title,
+                &mut vec![],
+                &mut BTreeMap::new(),
+                &rev,
+            )
+            .await?;
+        let original = std::str::from_utf8(before)?;
+        let request = if let Some(extra) = content
+            .strip_prefix(original)
+            .and_then(|s| s.strip_prefix('\n'))
+            .and_then(|s| s.strip_suffix('\n'))
+        {
+            ensure!(
+                doc.output(title)? == original,
+                "飞书原文已有变化，请先同步并重新编辑"
+            );
+            let root = doc
+                .blocks
+                .values()
+                .find(|b| b["block_type"] == 1)
+                .context("缺少文档根节点")?;
+            let parent = id(field(root, "block_id"))?;
+            let mut children = vec![];
+            for paragraph in extra.split("\n\n") {
+                ensure!(
+                    !paragraph.trim().is_empty() && text(paragraph, false) == paragraph,
+                    "追加内容仅支持纯文本段落，请用空行分隔"
+                );
+                children.push(json!({"block_type":2,"text":{"elements":[{"text_run":{"content":paragraph}}]}}));
+                ensure!(children.len() <= 50, "请分批追加段落");
+            }
+            self.http
+                .post(format!("{}{path}/blocks/{parent}/children", self.base))
+                .json(&json!({"index":-1,"children":children}))
+        } else {
+            let requests = doc.changes(title, original, content)?;
+            if requests.is_empty() {
+                return Ok(());
+            }
+            self.http
+                .patch(format!("{}{path}/blocks/batch_update", self.base))
+                .json(&json!({"requests":requests}))
+        };
+        let response = request
+            .bearer_auth(&self.token)
+            .query(&[("document_revision_id", &rev)])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("飞书连接异常，请同步核对结果"))?;
+        ensure!(
+            response.status().is_success(),
+            "飞书拒绝保存（{}），请检查编辑权限并同步最新版本",
+            response.status()
+        );
+        let reply: Value = response.json().await?;
+        ensure!(
+            reply["code"] == 0,
+            "飞书保存失败 {}：{}，请检查权限或同步最新版本",
+            reply["code"],
+            reply["msg"]
+        );
+        Ok(())
     }
 }

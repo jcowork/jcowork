@@ -862,7 +862,7 @@ impl RsiService {
                 .llm_router
                 .read()
                 .map_err(|e| anyhow::anyhow!("Router lock poisoned: {}", e))?;
-            router.get_provider(&model)?
+            router.for_user(&user.id).get_provider(&model)?
         };
 
         let usage_map = collect_usage(&self.data_dir, since).await;
@@ -1025,11 +1025,11 @@ impl RsiService {
     async fn resolve_model(&self, user: &User) -> String {
         let saved = self.user_settings.get_model(&user.id).await.ok().flatten();
         if let (Some(saved), Ok(router)) = (saved.as_deref(), self.llm_router.read()) {
-            if router.get_provider(saved).is_ok() {
+            if router.for_user(&user.id).get_provider(saved).is_ok() {
                 return saved.to_string();
             }
         }
-        self.default_model.clone()
+        self.llm_router.read().unwrap().for_user(&user.id).default_for(&self.default_model)
     }
 }
 

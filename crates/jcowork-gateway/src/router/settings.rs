@@ -43,7 +43,7 @@ pub(crate) async fn set_model(
     // Reject a provider nobody configured: the same string would make every
     // backend-initiated turn fail, and the user would have no clue why.
     if let Some(model) = model {
-        if state.llm_router.read().unwrap().get_provider(model).is_err() {
+        if state.llm_router.read().unwrap().for_user(&auth_user.user_id).get_provider(model).is_err() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": format!("未知的模型或未配置的 provider：{}", model) })),

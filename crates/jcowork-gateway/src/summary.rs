@@ -197,7 +197,7 @@ impl SummaryService {
         let model = self.resolve_model(user_id, None).await;
         let user_message = build_doc_detail_message(&source);
         let raw = self
-            .generate_with_prompt(DETAIL_SYSTEM_PROMPT, &user_message, &model)
+            .generate_with_prompt(user_id,DETAIL_SYSTEM_PROMPT, &user_message, &model)
             .await
             .ok_or(DetailSummaryError::Failed)?;
         let summary = sanitize_detail_summary(&raw);
@@ -246,7 +246,7 @@ impl SummaryService {
         }
         match self.user_settings.get_model(user_id).await {
             Ok(Some(model)) if !model.trim().is_empty() => model,
-            Ok(_) => self.default_model.clone(),
+            Ok(_) => self.llm_router.read().unwrap().for_user(user_id).default_for(&self.default_model),
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -262,8 +262,8 @@ impl SummaryService {
     /// card teaser (then trimmed to a single line).
     /// Returns None on any failure (already logged); the caller keeps the
     /// raw truncation as the card text.
-    async fn generate(&self, user_message: &str, model: &str) -> Option<String> {
-        let raw = self.generate_with_prompt(SYSTEM_PROMPT, user_message, model).await?;
+    async fn generate(&self, user_id:&str, user_message: &str, model: &str) -> Option<String> {
+        let raw = self.generate_with_prompt(user_id,SYSTEM_PROMPT, user_message, model).await?;
         let summary = sanitize_summary(&raw);
         if summary.is_empty() {
             tracing::warn!(model = %model, "Summary generation: model returned no usable text");
@@ -278,12 +278,14 @@ impl SummaryService {
     /// Returns None on any failure (already logged).
     async fn generate_with_prompt(
         &self,
+        user_id: &str,
         system_prompt: &str,
         user_message: &str,
         model: &str,
     ) -> Option<String> {
         let (model, provider) = {
-            let router = self.llm_router.read().ok()?;
+            let routers = self.llm_router.read().ok()?;
+            let router=routers.for_user(user_id);
             match router.get_provider(model) {
                 Ok(p) => (model.to_string(), p),
                 Err(e) if model != self.default_model => {
@@ -293,7 +295,7 @@ impl SummaryService {
                         fallback = %self.default_model,
                         "Summary generation: model unavailable; using the default model"
                     );
-                    match router.get_provider(&self.default_model) {
+                    match router.get_provider(&router.default_for(&self.default_model)) {
                         Ok(p) => (self.default_model.clone(), p),
                         Err(e) => {
                             tracing::warn!(
@@ -382,7 +384,7 @@ async fn generate_task_summary(
         entry.job_prompt.as_deref(),
         &entry.output,
     );
-    if let Some(summary) = svc.generate(&user_message, &model).await {
+    if let Some(summary) = svc.generate(&entry.user_id,&user_message, &model).await {
         cron_scheduler.set_task_result_summary(result_id, &summary).await;
         tracing::info!(result_id = %result_id, model = %model, len = summary.chars().count(), "Task result summary stored");
     }
@@ -426,7 +428,7 @@ async fn generate_doc_summary(svc: &SummaryService, data_dir: &str, user_id: &st
     }
     let model = svc.resolve_model(user_id, None).await;
     let user_message = build_doc_message(file_path, &head);
-    if let Some(summary) = svc.generate(&user_message, &model).await {
+    if let Some(summary) = svc.generate(user_id,&user_message, &model).await {
         if let Err(e) = index.set_document_summary(file_path, &summary).await {
             tracing::warn!(error = %e, file = %file_path, "Summary generation: store failed");
         } else {

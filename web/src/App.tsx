@@ -5,6 +5,7 @@ import Memory from './components/Memory';
 import Schedule from './components/Schedule';
 import Sidebar from './components/Sidebar';
 import Settings from './components/Settings';
+import Projects from './components/Projects';
 import SkillsSquare from './components/SkillsSquare';
 import Rsi from './components/Rsi';
 import PublicProfile from './components/PublicProfile';
@@ -162,6 +163,7 @@ function AppInner() {
   const [showSettings, setShowSettings] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
   const [showMemory, setShowMemory] = useState(false);
+  const [showProjects, setShowProjects] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [showDocuments, setShowDocuments] = useState(false);
   // RSI (recursive self-improvement) page and the nav switch state it shares.
@@ -332,7 +334,7 @@ function AppInner() {
 
   const switchToChatView = () => {
     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-    setShowSkills(false); setShowDocuments(false); setShowRsi(false);
+    setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false);
     setViewingPublicUser(null);
     // The chat is a view on top of the AI头条 home, on phone and PC alike.
     setMobileChatOpen(true);
@@ -858,7 +860,7 @@ function AppInner() {
     });
     // Reset tab state on account switch
     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-    setShowSkills(false); setShowDocuments(false);
+    setShowProjects(false); setShowSkills(false); setShowDocuments(false);
     setShowRsi(false);
     setViewingPublicUser(null);
     setShowAdminUsers(false);
@@ -1405,7 +1407,7 @@ function AppInner() {
   }
 
   // --- Authenticated view ---
-  const anyDetailOpen = showSettings || showDocuments || showSchedule || showMemory || showSkills || showRsi || showAdminUsers || viewingPublicUser !== null;
+  const anyDetailOpen = showSettings || showDocuments || showSchedule || showMemory || showProjects || showSkills || showRsi || showAdminUsers || viewingPublicUser !== null;
   // On narrow screens the tab root (AI头条 / 联系人 / 我的) replaces the
   // chat as the default view; everything else layers on top with a back arrow.
   const mobileRootView = isNarrow && !anyDetailOpen && !mobileChatOpen;
@@ -1418,14 +1420,14 @@ function AppInner() {
   // tab root on phones, the AI头条 home on PC).
   const closeMobileDetail = () => {
     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-    setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
+    setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
     setViewingPublicUser(null);
     setMobileChatOpen(false);
   };
 
   const openTabDetail = (open: () => void) => () => {
     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-    setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
+    setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
     setViewingPublicUser(null);
     setMobileChatOpen(false);
     open();
@@ -1436,6 +1438,7 @@ function AppInner() {
     : viewingPublicUser ? viewingPublicUser.username
     : showSettings ? t('navSettings')
     : showMemory ? t('navMemo')
+    : showProjects ? t('navProjects')
     : showSkills ? t('navSkillsConnectors')
     : showRsi ? t('navRsi')
     : showDocuments ? t('documents')
@@ -1464,21 +1467,22 @@ function AppInner() {
         onOpenPublicUser={(u) => {
           setViewingPublicUser(u);
           setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-          setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
+          setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
         }}
         isAdmin={activeAccount?.isAdmin}
         rsiEnabled={rsiEnabled}
         onToggleRsi={handleToggleRsi}
-        onRsi={() => { setShowRsi(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowSkills(false); setShowDocuments(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onRsi={() => { setShowRsi(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
         onFeed={() => { closeMobileDetail(); setMobileTab('feed'); }}
-        onChat={() => { setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); setMobileChatOpen(true); }}
-        onDocuments={() => { setShowDocuments(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowSkills(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
-        onSettings={() => { setShowSettings(true); setShowSchedule(false); setShowMemory(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
-        onSchedule={() => { setShowSchedule(true); setShowSettings(false); setShowMemory(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
-        onMemory={() => { setShowMemory(true); setShowSchedule(false); setShowSettings(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
-        onSkills={() => { setShowSkills(true); setShowMemory(false); setShowSchedule(false); setShowSettings(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
-        onAdminUsers={() => { setShowAdminUsers(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setViewingPublicUser(null); }}
-        currentView={showSettings ? 'settings' : showSchedule ? 'schedule' : showMemory ? 'memory' : showSkills ? 'skills' : showRsi ? 'rsi' : showDocuments ? 'documents' : showAdminUsers ? 'admin' : mobileChatOpen ? 'chat' : 'feed'}
+        onChat={() => { setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); setMobileChatOpen(true); }}
+        onDocuments={() => { setShowDocuments(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onSettings={() => { setShowSettings(true); setShowSchedule(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onSchedule={() => { setShowSchedule(true); setShowSettings(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onMemory={() => { setShowMemory(true); setShowSchedule(false); setShowSettings(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onProjects={openTabDetail(() => setShowProjects(true))}
+        onSkills={() => { setShowProjects(false); setShowSkills(true); setShowMemory(false); setShowSchedule(false); setShowSettings(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false); setViewingPublicUser(null); }}
+        onAdminUsers={() => { setShowAdminUsers(true); setShowSettings(false); setShowSchedule(false); setShowMemory(false); setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setViewingPublicUser(null); }}
+        currentView={showSettings ? 'settings' : showSchedule ? 'schedule' : showMemory ? 'memory' : showProjects ? 'projects' : showSkills ? 'skills' : showRsi ? 'rsi' : showDocuments ? 'documents' : showAdminUsers ? 'admin' : mobileChatOpen ? 'chat' : 'feed'}
         conversations={conversations}
         activeConvId={activeConvId}
         onNewChat={handleNewChat}
@@ -1542,6 +1546,13 @@ function AppInner() {
             return (
               <div key={acct.userId} style={{ display: (isActive && chatVisible) ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0 }}>
                 <Chat
+                  key={acctConvId}
+                  onProjectChange={(project, draft) => {
+                    const next = createConversation(acct.userId, project);
+                    if (draft) sessionStorage.setItem('chatDraft:' + next.id, draft);
+                    setConversations(next.convs);
+                    setActiveConvIdState(next.id);
+                  }}
                   userId={acct.userId}
                   token={acct.token}
                   conversationId={acctConvId}
@@ -1579,13 +1590,14 @@ function AppInner() {
                   onOpenPublicUser={(u) => {
                     setViewingPublicUser(u);
                     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
-                    setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
+                    setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false); setShowAdminUsers(false);
                   }}
                 />
               ) : (
                 <MineTab
                   username={activeAccount?.username ?? ''}
                   onMemory={openTabDetail(() => setShowMemory(true))}
+                  onProjects={openTabDetail(() => setShowProjects(true))}
                   onSkills={openTabDetail(() => setShowSkills(true))}
                   onSettings={openTabDetail(() => setShowSettings(true))}
                 />
@@ -1599,13 +1611,15 @@ function AppInner() {
               onClose={() => setViewingPublicUser(null)}
             />
           ) : showSettings && activeAccount ? (
-            <Settings onClose={() => setShowSettings(false)} userId={activeAccount.userId} token={activeAccount.token} />
+            <Settings key={activeAccount.userId} onClose={() => setShowSettings(false)} userId={activeAccount.userId} token={activeAccount.token} />
           ) : showDocuments && activeAccount ? (
             <Documents userId={activeAccount.userId} token={activeAccount.token} />
           ) : showSchedule && activeAccount ? (
             <Schedule userId={activeAccount.userId} token={activeAccount.token} />
           ) : showMemory && activeAccount ? (
             <Memory userId={activeAccount.userId} token={activeAccount.token} />
+          ) : showProjects && activeAccount ? (
+            <Projects key={activeAccount.userId} userId={activeAccount.userId} username={activeAccount.username} token={activeAccount.token} />
           ) : showSkills && activeAccount ? (
             <SkillsSquare userId={activeAccount.userId} token={activeAccount.token} />
           ) : showRsi && activeAccount ? (
