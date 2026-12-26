@@ -45,6 +45,7 @@ pub struct WsInput {
     pub msg_type: Option<String>,
     pub content: Option<String>,
     pub model: Option<String>,
+    pub engine: Option<String>,
     pub context_documents: Option<Vec<ContextDocument>>,
     pub history: Option<Vec<HistoryMessage>>,
     pub images: Option<Vec<ImageAttachment>>,
@@ -679,8 +680,10 @@ pub async fn ws_handler(
 
                         // Resolve model early — image handling needs it too
                         let account_default = llm_router.read().unwrap().for_user(&user_id).default_for(&default_model);
-                        let model_str = input.model.as_deref().unwrap_or(&account_default);
-                        last_chat_model = Some(model_str.to_string());
+                        let engine = input.engine.as_deref().unwrap_or("default");
+                        let use_cli = engine != "default";
+                        let model_str = if use_cli { engine } else { input.model.as_deref().unwrap_or(&account_default) };
+                        last_chat_model = (!use_cli).then(|| model_str.to_string());
 
                         // Reject a new task while one is already running for this
                         // conversation; adopt the finished task's history so
@@ -742,8 +745,8 @@ pub async fn ws_handler(
                         let has_images = input.images.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
                         let wants_image_html = has_images && user_wants_image_html(&user_content);
                         let native_images = has_images
-                            && !wants_image_html
-                            && llm_router.read().map(|r| r.for_user(&user_id).model_supports_vision(model_str)).unwrap_or(false);
+                            && (use_cli || (!wants_image_html
+                            && llm_router.read().map(|r| r.for_user(&user_id).model_supports_vision(model_str)).unwrap_or(false)));
                         if let Some(imgs) = &input.images {
                             if !imgs.is_empty() && !native_images {
                                 // Live re-check skill enablement and read the skill config
@@ -1025,7 +1028,9 @@ pub async fn ws_handler(
                         }
 
                         // Resolve provider
-                        let provider = {
+                        let provider = if use_cli {
+                            crate::cli::provider(&data_dir, &user_id, engine)
+                        } else {
                             let routers = llm_router.read().unwrap();
                             let router = routers.for_user(&user_id);
                             router.get_provider(model_str)
@@ -1149,7 +1154,7 @@ pub async fn ws_handler(
                                 // final round for a tools-off summary, so a turn
                                 // always ends with a real conclusion.
                                 max_turns: 30,
-                                llm_timeout_secs: 60,
+                                llm_timeout_secs: if use_cli { 300 } else { 60 },
                                 stream_timeout_secs: 120,
                                 tool_timeout_secs: if scoped { 125 } else { 30 },
                                 output: &mut sink,
@@ -1159,7 +1164,7 @@ pub async fn ws_handler(
                             }).await;
 
                             // Fallback if run_turn didn't send a done event
-                            if !result.completed {
+                            if !result.completed && !use_cli {
                                 let fallback_message = if result.turns_used > 0 {
                                     format!(
                                         "我已完成多轮工具探查，但还没来得及生成最终结论。你可以基于当前结果继续追问，或让我直接根据最近一次工具调用结果做总结。"

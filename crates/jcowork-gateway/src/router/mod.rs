@@ -606,6 +606,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/connectors/{id}/toggle", post(connectors::toggle_connector))
         .route("/api/connectors/{id}/tools", get(connectors::list_connector_tools))
         .route("/api/connectors/{id}/tools/{tool}/toggle", post(connectors::toggle_connector_tool))
+        .route("/api/chat-cli/{id}", get(crate::cli::status).post(crate::cli::login))
         .route("/api/ws", get(ws_upgrade))
         // Full-duplex voice call channel
         .route("/api/voice", get(voice_upgrade))

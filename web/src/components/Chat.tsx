@@ -12,6 +12,7 @@ import {
 } from '../chatStore';
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
+import { useChatEngine } from './ChatEngine';
 import ProjectScope from './ProjectScope';
 import VoiceCall from './VoiceCall';
 import BackgroundTasks from './BackgroundTasks';
@@ -278,6 +279,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
 
   // Voice call overlay + server-side availability (null = not yet fetched)
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const { engine, ready: engineReady, selector: engineSelector, engineStatus } = useChatEngine(userId, token, conversationId, visible, streaming || voiceOpen);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean | null>(null);
 
   // ── 播报 (generative-UI spoken broadcast) ──
@@ -805,6 +807,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (evt.kind === 'action') {
+      if (!engineReady) return;
       if (streamingRef.current) {
         setStatusMsg(t('uiBusy'));
         window.setTimeout(() => setStatusMsg(''), 3000);
@@ -827,7 +830,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
         } catch {}
       }
     }
-    ws.send(JSON.stringify({ type: 'ui_event', event: evt, model }));
+    ws.send(JSON.stringify({ type: 'ui_event', event: evt, model, engine }));
   };
 
   const replaySpeech = (speech: string) => {
@@ -918,7 +921,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   const sendMessageRef = useRef<() => void>(() => {});
   const dictation = useDictation({
     token,
-    enabled: connected && !streaming && !voiceOpen,
+    enabled: connected && engineReady && !streaming && !voiceOpen,
     readInput: () => inputLiveRef.current,
     writeInput: (v) => setInput(v),
     autoSend: () => sendMessageRef.current(),
@@ -929,7 +932,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   });
 
   const sendMessage = async () => {
-    if ((!input.trim() && selectedImages.length === 0) || !connected || streaming) return;
+    if ((!input.trim() && selectedImages.length === 0) || !connected || !engineReady || streaming) return;
     dictation.endSession();
 
     const images = selectedImages.length > 0 ? selectedImages : undefined;
@@ -965,7 +968,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       : undefined;
 
     wsRef.current?.send(
-      JSON.stringify({ content: input, model, context_documents, images })
+      JSON.stringify({ content: input, model, engine, context_documents, images })
     );
     setInput('');
     setSelectedImages([]);
@@ -1387,7 +1390,8 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       )}
 
       <div style={{ padding: voiceOpen ? '12px 16px' : 16, borderTop: '1px solid rgba(120,140,180,0.16)', background: 'rgba(14,20,32,0.5)' }}>
-        <ProjectScope project={project} conv={conversationId} token={token} visible={visible}
+        <ProjectScope engineSelector={!voiceOpen && engineSelector} engineStatus={!voiceOpen && engineStatus}
+          project={project} conv={conversationId} token={token} visible={visible}
           streaming={streaming || voiceOpen} onChange={id => onProjectChange(id, input)} />
         {voiceOpen ? (
           <VoiceCall
@@ -1947,7 +1951,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
           ) : (
             <button
               onClick={sendMessage}
-              disabled={!connected || (!input.trim() && selectedImages.length === 0)}
+              disabled={!connected || !engineReady || (!input.trim() && selectedImages.length === 0)}
               className="tech-btn"
               style={{ padding: '9px 22px' }}
             >

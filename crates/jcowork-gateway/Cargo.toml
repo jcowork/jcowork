@@ -42,8 +42,9 @@ base64 = { workspace = true }
 rand_core = { version = "0.6", features = ["std"] }
 async-trait = { workspace = true }
 
-[dev-dependencies]
 tempfile = { workspace = true }
+
+[dev-dependencies]
 sqlx = { workspace = true }
 jcowork-llm = { workspace = true, features = ["test-utils"] }
 tokio-tungstenite = { workspace = true }

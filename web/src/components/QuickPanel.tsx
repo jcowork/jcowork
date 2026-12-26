@@ -22,6 +22,7 @@ import {
   touchConversation,
 } from '../chatStore';
 import { parseSegments } from '../utils/genUi';
+import { useChatEngine } from './ChatEngine';
 import ProjectScope from './ProjectScope';
 import { MicButton, DictationChip } from './MicButton';
 import { useDictation } from '../utils/useDictation';
@@ -150,6 +151,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
   const [input, setInput] = useState(initialInput);
   const [connected, setConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const { engine, ready: engineReady, selector: engineSelector, engineStatus } = useChatEngine(userId, token, convId, expanded, streaming);
   const [statusMsg, setStatusMsg] = useState('');
   const [quitArmed, setQuitArmed] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
@@ -265,7 +267,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
   const sendRef = useRef<(text: string) => void>(() => {});
   const dictation = useDictation({
     token,
-    enabled: connected && !streaming && !!userId && expanded,
+    enabled: connected && engineReady && !streaming && !!userId && expanded,
     readInput: () => inputLiveRef.current,
     writeInput: (v) => {
       setInput(v);
@@ -280,7 +282,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
 
   const send = (text: string) => {
     const content = text.trim();
-    if (!content || !connected || streamingRef.current || !userId) return;
+    if (!content || !engineReady || !connected || streamingRef.current || !userId) return;
     dictation.endSession();
     const msg: Message = { role: 'user', content, timestamp: Date.now() };
     setMessages((prev) => [...prev, msg]);
@@ -295,7 +297,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
         if (parsed.provider && parsed.model) model = `${parsed.provider}:${parsed.model}`;
       }
     } catch {}
-    wsRef.current?.send(JSON.stringify({ content, model }));
+    wsRef.current?.send(JSON.stringify({ content, model, engine }));
     setInput('');
     if (taRef.current) taRef.current.style.height = 'auto';
   };
@@ -433,7 +435,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
                 </div>
                 <div style={{ fontSize: 12, color: '#7d8db0', marginBottom: 4 }}>{t('quickHintEmpty')}</div>
                 {quickChips.map((chip) => (
-                  <button key={chip} className="qp-chip" onClick={() => send(chip)} disabled={!connected}>✦ {chip}</button>
+                  <button key={chip} className="qp-chip" onClick={() => send(chip)} disabled={!connected || !engineReady}>✦ {chip}</button>
                 ))}
               </div>
             )}
@@ -460,7 +462,8 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
           )}
 
           <div className="qp-scope">
-            <ProjectScope project={project} token={token} conv={convId} visible={expanded}
+            <ProjectScope engineSelector={engineSelector} engineStatus={engineStatus}
+              project={project} token={token} conv={convId} visible={expanded}
               streaming={streaming || dictation.listening} onChange={id => {
                 dictation.endSession();
                 onProjectChange(id, input);
@@ -491,7 +494,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
               />
               <MicButton
                 listening={dictation.listening}
-                disabled={!connected || streaming}
+                disabled={!connected || !engineReady || streaming}
                 onClick={dictation.toggle}
               />
               {dictation.countdown != null && (
@@ -501,7 +504,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
             {streaming ? (
               <button className="tech-btn-danger" onClick={stop}>⬛ {t('stop')}</button>
             ) : (
-              <button className="tech-btn" onClick={() => send(input)} disabled={!connected || !input.trim()}>{t('send')}</button>
+              <button className="tech-btn" onClick={() => send(input)} disabled={!connected || !engineReady || !input.trim()}>{t('send')}</button>
             )}
           </div>
         </>

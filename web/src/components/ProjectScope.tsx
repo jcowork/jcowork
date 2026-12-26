@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 
 type Summary = { id: string; name: string; archived: boolean };
 type Draft = { id: string; action: string; path: string; content: string; remote: boolean };
 type Props = {
+  engineSelector: ReactNode;
+  engineStatus: ReactNode;
   project: string;
   token: string;
   conv: string;
@@ -11,9 +13,8 @@ type Props = {
   onChange: (id: string) => void;
 };
 
-export default function ProjectScope({ project, token, conv, visible, streaming, onChange }: Props) {
+export default function ProjectScope({ engineSelector, engineStatus, project, token, conv, visible, streaming, onChange }: Props) {
   const [projects, setProjects] = useState<Summary[]>([]);
-  const [bases, setBases] = useState<string[]>([]);
   const [items, setItems] = useState<Draft[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -53,10 +54,9 @@ export default function ProjectScope({ project, token, conv, visible, streaming,
     let alive = true;
     request(endpoint + '?conv=' + encodeURIComponent(conv)).then(data => {
       if (!alive) return;
-      setBases(data.bases);
       setItems(data.items);
     }).catch(e => {
-      if (alive) { setItems([]); setBases([]); setError(e.message); }
+      if (alive) { setItems([]); setError(e.message); }
     });
     return () => { alive = false; };
   }, [visible, token, project, conv, streaming, busy, refresh]);
@@ -78,20 +78,16 @@ export default function ProjectScope({ project, token, conv, visible, streaming,
   }
 
   return <div style={{ fontSize: 12, color: '#98b4d6', marginBottom: 9, overflowWrap: 'anywhere' }}>
-    <div style={{ display: 'flex', gap: 9, alignItems: 'center' }}>
-      <label htmlFor={'scope-' + conv}>项目</label>
-      <select id={'scope-' + conv} value={project} disabled={streaming || busy}
-        style={{ color: '#dceaff', background: '#15253c', border: '1px solid #345477', borderRadius: 7, padding: '5px 9px', maxWidth: '50%' }}
-        title="切换项目将开启独立对话" onChange={e => onChange(e.target.value)}>
-        <option value="">普通对话</option>
+    <div className="chat-scope-row">
+      {engineSelector}
+      <select aria-label="项目" id={'scope-' + conv} value={project} disabled={streaming || busy}
+        title={projects.find(x => x.id === project)?.name || '选择项目，开启独立对话'} onChange={e => onChange(e.target.value)}>
+        <option value="">默认项目</option>
         {project && !projects.some(x => x.id === project) && <option value={project}>当前项目</option>}
         {projects.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
       </select>
-      {project && <span style={{ overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', flex: 1 }} title={bases.join('、')}>
-        {bases.length ? '项目知识库 · ' + bases.join('、') : '未关联知识库，可使用已启用的技能'}
-      </span>}
-      {project && <button className="tech-icon-btn" disabled={busy} onClick={() => {setError(''); setRefresh(x => x + 1);}}>刷新</button>}
     </div>
+    {engineStatus}
     {notice && <div role="status">{notice}</div>}
     {error && <div role="alert" style={{color:'#ffac90'}}>{error}</div>}
     <div style={{ maxHeight: '32vh', overflowY: 'auto' }}>
