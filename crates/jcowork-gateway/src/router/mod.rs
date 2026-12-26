@@ -35,6 +35,7 @@ pub(crate) mod providers;
 pub(crate) mod public_users;
 pub(crate) mod rsi;
 pub(crate) mod settings;
+mod device;
 pub mod knowledge;
 pub(crate) mod skills;
 pub(crate) mod upload;
@@ -559,6 +560,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/providers", post(providers::save_providers))
         .route("/api/agent-identity", get(memory::get_agent_identity))
         .route("/api/agent-identity", put(memory::set_agent_identity))
+        .route("/api/auth/device", post(device::remember).delete(device::forget))
         .route("/api/profile", get(profile::get_profile))
         .route("/api/profile/phone", post(profile::bind_phone))
         .route("/api/profile/password", post(profile::change_password))
@@ -710,7 +712,7 @@ const BOOTSTRAP_ALLOWLIST: &[&str] = &["/api/profile", "/api/profile/password"];
 /// config endpoints the mail setup screen itself uses.
 const MAIL_SETUP_ALLOWLIST: &[&str] = &["/api/profile", "/api/admin/mail", "/api/admin/mail/test"];
 
-/// JWT authentication middleware.
+/// JWT and remembered-device authentication middleware.
 /// Extracts user_id from the Bearer token and inserts it into request extensions.
 async fn auth_middleware(
     State(state): State<AppState>,
@@ -743,12 +745,12 @@ async fn auth_middleware(
         }
     };
 
-    match auth::verify_token(&state.auth_config, &token) {
-        Ok(claims) => {
+    match device::identify(&state, req.headers(), &token).await {
+        Ok(user_id) => {
             // Re-validate the account against the DB on every request so that
             // permanently deleted users and recycle-bin (trashed) users are
             // rejected immediately, even with a still-valid JWT.
-            match state.user_store.get_user_by_id(&claims.sub).await {
+            match state.user_store.get_user_by_id(&user_id).await {
                 Ok(Some(user)) if user.deleted_at.is_none() => {
                     // Forced password change: while the admin account still
                     // runs on the bootstrap password it may only read its
@@ -813,22 +815,14 @@ async fn auth_middleware(
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({"error": "Account has been deleted"})),
                 ).into_response(),
-                Ok(None) => (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({"error": "Account not found"})),
-                ).into_response(),
+                Ok(None) => device::invalid(),
                 Err(e) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": format!("Auth lookup failed: {}", e)})),
                 ).into_response(),
             }
         }
-        Err(e) => {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": format!("Invalid token: {}", e)})),
-            ).into_response()
-        }
+        Err(response) => response,
     }
 }
 

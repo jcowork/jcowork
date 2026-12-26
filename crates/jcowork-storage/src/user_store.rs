@@ -174,7 +174,36 @@ impl UserStore {
         .execute(&pool)
         .await; // Ignore error if column already exists
 
+        sqlx::query("CREATE TABLE IF NOT EXISTS device_sessions (
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            digest BLOB NOT NULL, version TEXT NOT NULL
+        )").execute(&pool).await?;
+        sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_trashed_sessions
+            AFTER UPDATE OF deleted_at ON users WHEN NEW.deleted_at IS NOT NULL
+            BEGIN DELETE FROM device_sessions WHERE user_id=NEW.id; END")
+            .execute(&pool).await?;
+        sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_password_sessions
+            AFTER UPDATE OF password_hash ON users WHEN NEW.password_hash <> OLD.password_hash
+            BEGIN DELETE FROM device_sessions WHERE user_id=NEW.id; END")
+            .execute(&pool).await?;
         Ok(Self { pool })
+    }
+
+    pub async fn remember_device(&self, user: &str, id: &str, digest: &[u8], version: &str) -> Result<()> {
+        sqlx::query("INSERT INTO device_sessions (user_id,id,digest,version) VALUES (?,?,?,?)")
+            .bind(user).bind(id).bind(digest).bind(version).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn device_user(&self, id: &str, digest: &[u8], version: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT user_id FROM device_sessions WHERE id=? AND digest=? AND version=?")
+            .bind(id).bind(digest).bind(version).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn forget_device(&self, user: &str, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM device_sessions WHERE user_id=? AND id=?")
+            .bind(user).bind(id).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Create a new user. Returns error if username already exists.
@@ -697,6 +726,26 @@ fn random_suffix() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn device_login_survives_restart_and_checks_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let store = UserStore::new(path).await.unwrap();
+        let user = store.create_user("test", "hash", false).await.unwrap();
+        store.remember_device(&user.id, "one", b"hash1", "v1").await.unwrap();
+        store.remember_device(&user.id, "two", b"hash2", "v1").await.unwrap();
+        drop(store);
+        let store = UserStore::new(path).await.unwrap();
+        assert_eq!(store.device_user("one", b"hash1", "v1").await.unwrap(), Some(user.id.clone()));
+        assert!(store.device_user("one", b"hash1", "v2").await.unwrap().is_none());
+        assert!(store.device_user("one", b"hash2", "v1").await.unwrap().is_none());
+        store.forget_device(&user.id, "one").await.unwrap();
+        assert!(store.device_user("one", b"hash1", "v1").await.unwrap().is_none());
+        assert!(store.device_user("two", b"hash2", "v1").await.unwrap().is_some());
+        store.update_password_hash(&user.id, "changed").await.unwrap();
+        assert!(store.device_user("two", b"hash2", "v1").await.unwrap().is_none());
+    }
+
     use super::*;
 
     /// The TempDir must be returned and held by the test — dropping it deletes

@@ -39,52 +39,53 @@ import {
   removeAccount,
 } from './accountStore';
 
-// Idle sign-out bookkeeping (one hour). The timestamp is persisted because
-// the sleep/wake handler reloads the page after 30s hidden, and it is cleared
-// on every path that ends a session so the next sign-in starts a fresh hour.
-const IDLE_LOGOUT_MS = 60 * 60 * 1000;
-const IDLE_ACTIVITY_KEY = 'jcowork_last_activity';
-
-// Global fetch wrapper:
-// 1. Prepend API_BASE for relative URLs (Tauri custom-protocol → http://localhost:3000)
-// 2. 401 interceptor — remove the specific account whose token caused the 401.
-// This runs once at module load and affects ALL fetch calls across the app.
-const _origFetch = window.fetch;
+// Only a definitive response from our own session middleware may end a
+// login. Provider errors and late responses for replaced tokens are harmless.
+const _origFetch = window.fetch.bind(window);
 window.fetch = async function(input: RequestInfo | URL, init?: RequestInit) {
-  // Prepend API_BASE for relative URL strings (e.g. "/api/auth/login")
   if (API_BASE && typeof input === 'string' && input.startsWith('/')) {
     input = API_BASE + input;
   }
-  // Extract the Authorization header token (if any) before the request
-  let reqToken: string | undefined;
-  if (init?.headers) {
-    const h = init.headers instanceof Headers ? init.headers : new Headers(init.headers as Record<string, string>);
-    reqToken = h.get('Authorization')?.replace('Bearer ', '') ?? undefined;
-  }
-  const res = await _origFetch.call(window, input, init);
-  if (res.status === 401 && reqToken) {
-    // Decode JWT payload to find the userId for this specific token
-    try {
-      const payload = JSON.parse(atob(reqToken.split('.')[1]));
-      const uid = payload.sub || payload.user_id || payload.userId;
-      if (uid) {
-        const remaining = removeAccount(uid);
-        saveAccounts(remaining);
-        // If no accounts left, reload to show login
-        if (remaining.length === 0) {
-          localStorage.removeItem(IDLE_ACTIVITY_KEY);
-          clearActiveAccount();
-          window.location.reload();
-        } else {
-          // Switch to the first remaining account
-          setActiveAccount(remaining[0].userId);
-          window.location.reload();
+  const res = await _origFetch(input, init);
+  if (res.status === 401 && init?.headers && typeof input === 'string') {
+    const url = new URL(input, window.location.href);
+    const token = new Headers(init.headers).get('Authorization')?.replace(/^Bearer /, '');
+    if (token && url.origin === (API_BASE || location.origin) && url.pathname.startsWith('/api/')) {
+      const data = await res.clone().json().catch(() => null);
+      const account = loadAccounts().find(a => a.token === token);
+      if (account && data?.code === 'session_invalid') {
+        const remaining = removeAccount(account.userId);
+        if (getActiveAccount() === account.userId) {
+          if (remaining.length) setActiveAccount(remaining[0].userId);
+          else clearActiveAccount();
         }
+        window.location.reload();
       }
-    } catch {}
+    }
   }
   return res;
 };
+
+function forgetDevice(token: string) {
+  if (!token.startsWith('dev_')) return;
+  void _origFetch(API_BASE + '/api/auth/device', {
+    method: 'DELETE', headers: { Authorization: 'Bearer ' + token }, keepalive: true,
+  }).catch(() => {});
+}
+
+// Verify the browser accepted the cookie before discarding a valid JWT.
+async function rememberDevice(account: AuthState): Promise<string | null> {
+  const res = await fetch('/api/auth/device', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + account.token },
+  });
+  if (!res.ok) return null;
+  const { token } = await res.json();
+  if (!token?.startsWith('dev_') || token === account.token) return null;
+  const check = await _origFetch(API_BASE + '/api/profile', {
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  return check.ok ? token : null;
+}
 
 // Auth-screen styling. Module-level because the login card and the forced
 // phone-binding card are two separate early returns that must look the same.
@@ -804,6 +805,7 @@ function AppInner() {
 
   const logout = () => {
     if (!activeAccount) return;
+    forgetDevice(activeAccount.token);
     const remaining = removeAccount(activeAccount.userId);
     setAccounts(remaining);
     // Clean up refs for removed account
@@ -816,49 +818,26 @@ function AppInner() {
     } else {
       setActiveUserId('');
       setActiveAccount('');
-      localStorage.removeItem(IDLE_ACTIVITY_KEY);
       clearActiveAccount();
     }
   };
 
-  // Idle sign-out: after one hour without any interaction, drop every stored
-  // session and reload into the signed-out feed. Activity events only bump an
-  // in-memory stamp (persisted at most every 10s) so scrolling stays cheap.
+  // Upgrade a valid legacy login once and renew the device cookie on launch.
+  // Do not restore accounts removed while a request was in flight.
+  const remembered = useRef(new Set<string>());
   useEffect(() => {
-    if (accounts.length === 0) return;
-    let last = Number(localStorage.getItem(IDLE_ACTIVITY_KEY)) || Date.now();
-    localStorage.setItem(IDLE_ACTIVITY_KEY, String(last));
-    let lastPersist = last;
-    let fired = false;
-
-    const touch = () => {
-      last = Date.now();
-      if (last - lastPersist >= 10_000) {
-        lastPersist = last;
-        localStorage.setItem(IDLE_ACTIVITY_KEY, String(last));
-      }
-    };
-    const check = () => {
-      if (fired || Date.now() - last < IDLE_LOGOUT_MS) return;
-      fired = true;
-      localStorage.removeItem(IDLE_ACTIVITY_KEY);
-      clearActiveAccount();
-      saveAccounts([]);
-      window.location.reload();
-    };
-    // A session left idle across a reload may already be past the limit.
-    check();
-
-    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll'];
-    events.forEach((name) => window.addEventListener(name, touch, { passive: true, capture: true }));
-    document.addEventListener('visibilitychange', check);
-    const iv = window.setInterval(check, 30_000);
-    return () => {
-      events.forEach((name) => window.removeEventListener(name, touch, { capture: true }));
-      document.removeEventListener('visibilitychange', check);
-      window.clearInterval(iv);
-    };
-  }, [accounts.length]);
+    for (const account of accounts) {
+      if (account.mustChangePassword || account.mustConfigureMail || remembered.current.has(account.token)) continue;
+      remembered.current.add(account.token);
+      void rememberDevice(account).then(token => {
+        if (!token) return;
+        const current = loadAccounts().find(a => a.token === account.token);
+        if (!current) { forgetDevice(token); return; }
+        remembered.current.add(token);
+        setAccounts(upsertAccount({ ...current, token }));
+      }).catch(() => { remembered.current.delete(account.token); });
+    }
+  }, [accounts]);
 
   // Switch active account: save current convs to ref, load target's
   const handleSwitchAccount = useCallback((userId: string) => {
@@ -944,12 +923,13 @@ function AppInner() {
   }, []);
 
   const handleRemoveAccount = useCallback((userId: string) => {
+    const account = loadAccounts().find(a => a.userId === userId);
+    if (account) forgetDevice(account.token);
     const remaining = removeAccount(userId);
     setAccounts(remaining);
     delete accountConvsRef.current[userId];
     delete accountActiveConvRef.current[userId];
     if (remaining.length === 0) {
-      localStorage.removeItem(IDLE_ACTIVITY_KEY);
       clearActiveAccount();
     }
     if (userId === activeUserId) {

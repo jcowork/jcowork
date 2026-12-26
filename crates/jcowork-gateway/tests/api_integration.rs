@@ -5269,3 +5269,24 @@ async fn test_voice_hybrid_full_duplex_with_background_task() {
     text_task.abort();
     serve_task.abort();
 }
+
+#[tokio::test]
+async fn test_remember_device() {
+    use tower::ServiceExt;
+    let mut app = TestApp::new().await;
+    app.sms_login().await;
+    let res = app.make_request("POST", "/api/auth/device", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let id = json_body(res).await["token"].as_str().unwrap().to_owned();
+    let request = |method: &str, path: &str, value: &str| {
+        let req = Request::builder().method(method).uri(path)
+            .header("authorization", format!("Bearer {id}")).header("cookie", value)
+            .body(Body::empty()).unwrap();
+        app.router.clone().oneshot(req)
+    };
+    assert_eq!(request("GET","/api/profile","").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(request("GET","/api/profile",&cookie).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(request("DELETE","/api/auth/device",&cookie).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(request("GET","/api/profile",&cookie).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
