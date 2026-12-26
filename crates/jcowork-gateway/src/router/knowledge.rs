@@ -532,6 +532,81 @@ pub(crate) struct Command {
     #[serde(default)]
     input: String,
 }
+/// Caller holds the library lock. Keep the same lock order as draft approval.
+async fn delete_base(
+    state: &AppState,
+    auth: &AuthUser,
+    lib: &Library<'_>,
+    name: &str,
+    sources: &mut Sources,
+) -> Result<()> {
+    let _projects = super::projects::project_guard(lib.user).await;
+    let root = lib.root();
+    let parent = root.join(ROOT);
+    ensure!(
+        fs::symlink_metadata(&root).await?.is_dir()
+            && fs::symlink_metadata(&parent).await?.is_dir(),
+        "知识库目录不可用"
+    );
+    // Require the actual entry name even on case-insensitive volumes.
+    let mut entries = fs::read_dir(&parent).await?;
+    loop {
+        let entry = entries
+            .next_entry()
+            .await?
+            .context("知识库不存在，请刷新")?;
+        if entry.file_name() == name {
+            ensure!(
+                entry.file_type().await?.is_dir(),
+                "不能删除链接或非知识库目录"
+            );
+            break;
+        }
+    }
+    let dir = parent.join(name);
+    let prefix = format!("{ROOT}/{name}/");
+    let index = WorkspaceIndex::cached(lib.data_dir, lib.user).await?;
+    let docs = index.list_all(Some(&format!("{ROOT}/{name}"))).await?;
+    let staged = lib.home.join(format!(".deleting-{}", uuid::Uuid::new_v4()));
+    fs::rename(&dir, &staged).await?;
+    let source = sources.remove(name);
+    let update: Result<()> = async {
+        if source.is_some() {
+            lib.save(sources).await?;
+        }
+        // SQL LIKE treats % and _ in library names as wildcards.
+        for doc in &docs {
+            if doc.file_path.starts_with(&prefix) {
+                index.remove_file(&doc.file_path).await?;
+            }
+        }
+        state
+            .user_store
+            .unlink_knowledge_base(lib.user, name, &auth.username)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = update {
+        fs::rename(&staged, &dir)
+            .await
+            .context("恢复知识库目录失败")?;
+        if let Some(source) = source {
+            sources.insert(name.into(), source);
+            lib.save(sources).await?;
+        }
+        for doc in docs.iter().filter(|d| d.file_path.starts_with(&prefix)) {
+            let _ = lib.index(&doc.file_path).await;
+        }
+        return Err(err);
+    }
+    chat::discard_base(lib.user, &prefix);
+    fs::remove_dir_all(staged)
+        .await
+        .context("已解除关联，但本地副本未完全清理")?;
+    Ok(())
+}
+
 pub(crate) async fn change(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
@@ -546,6 +621,10 @@ pub(crate) async fn change(
     let mut sources = lib.sources().await.map_err(error)?;
     let name = cmd.name;
     match cmd.action.as_str() {
+        "delete" => {
+            delete_base(&state, &auth, &lib, &name, &mut sources).await.map_err(error)?;
+            return Ok(Json(json!({"deleted": name})));
+        }
         "space" | "document" => {
             let source = parse(&cmd.input, cmd.action == "space").map_err(error)?;
             let dir = lib.directory(ROOT).await.map_err(error)?.join(&name);

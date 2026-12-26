@@ -1281,8 +1281,11 @@ export default function Projects({
                       if (!e.currentTarget.open) void getBases();
                     }}
                   >
-                    <summary>新建知识库 · 本地上传或从飞书导入</summary>
-                    <KnowledgeBases token={token} />
+                    <summary>管理知识库 · 上传、飞书导入或删除</summary>
+                    <KnowledgeBases token={token} onDeleted={(name) => {
+                      void getBases();
+                      if (p?.bases.includes(name)) void load(p.id);
+                    }} />
                   </details>
                 </>
               )}

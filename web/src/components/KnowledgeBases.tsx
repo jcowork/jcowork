@@ -8,10 +8,11 @@ type Base = { name: string; source: null | {
 } };
 const pathOf = (f: File) => f.webkitRelativePath || f.name;
 
-export default function KnowledgeBases({ token }: { token: string }) {
+export default function KnowledgeBases({ token, onDeleted }: { token: string; onDeleted?: (name: string) => void }) {
   const { lang } = useLang();
   const label = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const [items, setItems] = useState<Base[]>([]);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<Mode>('local');
@@ -84,6 +85,12 @@ export default function KnowledgeBases({ token }: { token: string }) {
           body: JSON.stringify({ name: target, action, input: input.trim() }),
         });
         if (data.started) setBusy(true);
+        if (action === 'delete') {
+          setDeleting(null);
+          setItems(old => old.filter(item => item.name !== target));
+          setNotice(label('已删除知识库「' + target + '」', 'Deleted “' + target + '”'));
+          onDeleted?.(target);
+        }
       }
       if (action === mode) {
         setOpen(false);
@@ -107,7 +114,7 @@ export default function KnowledgeBases({ token }: { token: string }) {
     <div className="kb-row">
       <strong>{label('知识库', 'Knowledge bases')} · {items.length}</strong>
       <button className="kb-primary" disabled={!!progress} aria-expanded={open}
-        onClick={() => { setOpen(!open); setNotice(''); }}>
+        onClick={() => { setOpen(!open); setDeleting(null); setNotice(''); }}>
         {open ? label('收起', 'Close') : label('＋ 添加知识库', '+ Add knowledge base')}
       </button>
     </div>
@@ -158,7 +165,22 @@ export default function KnowledgeBases({ token }: { token: string }) {
             {source.paused ? label('恢复同步', 'Resume') : label('暂停同步', 'Pause')}
           </button>
         </>}
+        <button type="button" className="kb-delete" disabled={locked} aria-expanded={deleting === title}
+          onClick={() => { setNotice(''); setDeleting(deleting === title ? null : title); }}>
+          {label('删除', 'Delete')}
+        </button>
       </div>
+      {deleting === title && <div className="kb-confirm" role="group" aria-label={label('删除知识库', 'Delete knowledge base')}>
+        <b>{label('确认删除知识库「' + title + '」？', 'Delete “' + title + '”?')}</b>
+        <p>{label('将永久删除库内全部本地文档、索引和待确认的修改，并解除所有项目关联。此操作无法撤销。',
+          'This permanently deletes all local documents, indexes and pending changes in this library and unlinks it from all projects. This cannot be undone.')}</p>
+        <p>{source ? label('同步将停止，飞书原文不会删除。', 'Sync will stop. Feishu originals will remain intact.')
+          : label('上传前的原始文件不会删除。', 'The original files you uploaded will remain intact.')}</p>
+        <div className="kb-row">
+          <button type="button" disabled={!!progress} onClick={() => setDeleting(null)}>{label('取消', 'Cancel')}</button>
+          <button type="button" className="kb-danger" disabled={locked} onClick={() => void run('delete', title)}>{label('确认删除', 'Confirm deletion')}</button>
+        </div>
+      </div>}
       {source && <small>
         {source.paused ? label('已暂停', 'Paused') : label('每 15 分钟同步', 'Every 15 min')}
         {source.last && ' · ' + new Date(source.last * 1000).toLocaleString()}

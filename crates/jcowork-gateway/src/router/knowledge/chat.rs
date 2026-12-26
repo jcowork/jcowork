@@ -39,6 +39,10 @@ struct Draft {
     remote: Option<String>,
 }
 static DRAFTS: LazyLock<dashmap::DashMap<String, Draft>> = LazyLock::new(Default::default);
+pub(super) fn discard_base(user: &str, prefix: &str) {
+    DRAFTS.retain(|_, d| d.owner != user || !d.path.starts_with(prefix));
+}
+
 impl Draft {
     fn visible(&self, user: &str, p: &str, c: &str, bases: &[String]) -> bool {
         self.owner == user

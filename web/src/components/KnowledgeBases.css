@@ -17,3 +17,11 @@
 .kb [role=status] { color:#79baff }
 .kb [role=alert] { color:#ffa198 }
 @media(max-width:560px){.kb { padding:12px }.kb fieldset { padding:10px }.kb button { padding:6px 8px }}
+
+.kb button.kb-delete { color:#ff9f99; border-color:#864747; background:transparent }
+.kb button.kb-delete:hover { background:#482629; border-color:#ff9f99 }
+.kb .kb-confirm { margin-top:10px; padding:12px; border:1px solid #864747; background:#291c23; border-radius:9px }
+.kb .kb-confirm p { line-height:1.6; margin:6px 0; color:#e2c9cb }
+.kb .kb-confirm .kb-row { justify-content:flex-end; margin-top:10px }
+.kb button.kb-danger { background:#b52b36; border-color:#d84d56; color:white }
+.kb button.kb-danger:hover { background:#cb3541; color:white }

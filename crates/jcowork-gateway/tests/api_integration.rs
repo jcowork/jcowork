@@ -5745,3 +5745,95 @@ async fn astra_routes_user_requests_to_responses_endpoint() {
     );
     serve.abort();
 }
+
+#[tokio::test]
+async fn delete_knowledge_base_is_scoped() {
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let home = std::path::Path::new(&app.data_dir).join(&user);
+    let root = home.join("workspace");
+    let index = jcowork_storage::WorkspaceIndex::cached(&app.data_dir, &user)
+        .await
+        .unwrap();
+    for name in ["A_", "A_2", "AB"] {
+        let path = format!("知识库/{name}/sub/test.md");
+        std::fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&path), "sample").unwrap();
+        index
+            .add_document(&path, &root.to_string_lossy())
+            .await
+            .unwrap();
+    }
+    let src = json!({"kind":"document","token":"fake","paused":true,"last":null,"files":{},"pending":[],"message":""});
+    std::fs::write(
+        home.join("knowledge.json"),
+        json!({"A_":src,"AB":src}).to_string(),
+    )
+    .unwrap();
+    let p = json_body(
+        app.make_request(
+            "POST",
+            "/api/projects",
+            Some(json!({"action":"create","data":{"name":"demo"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = p["id"].as_str().unwrap();
+    assert!(app
+        .make_request(
+            "POST",
+            "/api/projects",
+            Some(json!({"id":id,"rev":1,"action":"base","data":{"name":"A_"}}))
+        )
+        .await
+        .status()
+        .is_success());
+    for name in ["..", "A_/sub", "missing"] {
+        assert!(!app
+            .make_request(
+                "POST",
+                "/api/knowledge",
+                Some(json!({"action":"delete","name":name}))
+            )
+            .await
+            .status()
+            .is_success());
+    }
+    let res = app
+        .make_request(
+            "POST",
+            "/api/knowledge",
+            Some(json!({"action":"delete","name":"A_"})),
+        )
+        .await;
+    assert!(res.status().is_success(), "{:?}", json_body(res).await);
+    assert!(!root.join("知识库/A_").exists());
+    let docs = index.list_all(None).await.unwrap();
+    assert_eq!(docs.len(), 2);
+    for name in ["A_2", "AB"] {
+        let path = format!("知识库/{name}/sub/test.md");
+        assert!(root.join(&path).exists() && docs.iter().any(|d| d.file_path == path));
+    }
+    let sources: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join("knowledge.json")).unwrap()).unwrap();
+    assert!(sources.get("A_").is_none() && sources.get("AB").is_some());
+    let p = json_body(
+        app.make_request("GET", &format!("/api/projects/{id}"), None)
+            .await,
+    )
+    .await;
+    assert_eq!(p["bases"], json!([]));
+    assert_eq!(p["rev"], 3);
+    assert!(app
+        .make_request(
+            "POST",
+            "/api/knowledge",
+            Some(json!({"action":"delete","name":"A_2"}))
+        )
+        .await
+        .status()
+        .is_success());
+    assert!(!root.join("知识库/A_2").exists());
+}

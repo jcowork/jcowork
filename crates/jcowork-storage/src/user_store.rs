@@ -201,6 +201,35 @@ impl UserStore {
             .bind(user).fetch_all(&self.pool).await?)
     }
 
+    /// Remove references from active and archived projects in one transaction.
+    pub async fn unlink_knowledge_base(&self, user: &str, name: &str, actor: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT id,revision,summary,body FROM projects WHERE owner=? AND EXISTS
+             (SELECT 1 FROM json_each(projects.body,'$.bases') WHERE value=?)"
+        ).bind(user).bind(name).fetch_all(&mut *tx).await?;
+        for (id, rev, summary, body) in rows {
+            let mut body: serde_json::Value = serde_json::from_str(&body)?;
+            let mut summary: serde_json::Value = serde_json::from_str(&summary)?;
+            if let Some(bases) = body["bases"].as_array_mut() {
+                bases.retain(|b| b != name);
+            }
+            if let Some(history) = body["history"].as_array_mut() {
+                history.push(serde_json::json!({
+                    "at": chrono::Utc::now().timestamp_millis(), "actor": actor,
+                    "task": "", "text": format!("知识库已删除，解除关联 {name}")
+                }));
+            }
+            body["rev"] = (rev + 1).into();
+            summary["rev"] = (rev + 1).into();
+            sqlx::query("UPDATE projects SET revision=?,summary=?,body=?,updated_at=unixepoch() WHERE owner=? AND id=?")
+                .bind(rev + 1).bind(summary.to_string()).bind(body.to_string())
+                .bind(user).bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn project_read(&self, user: &str, id: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT body FROM projects WHERE owner=? AND id=?")
             .bind(user).bind(id).fetch_optional(&self.pool).await?)
