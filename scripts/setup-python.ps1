@@ -45,7 +45,7 @@ $pip = Join-Path $VenvDir "Scripts\pip.exe"
 
 # Install packages (must match scripts/setup-python.sh)
 Write-Host "Installing Python packages (playwright, pdftext, docling, sentence-transformers)..."
-& $pip install --quiet playwright pdftext docling sentence-transformers fastapi uvicorn python-multipart Pillow
+& $pip install --quiet beautifulsoup4 playwright pdftext docling sentence-transformers fastapi uvicorn python-multipart Pillow
 
 # Install Playwright Chromium browser
 Write-Host "Installing Playwright Chromium browser..."

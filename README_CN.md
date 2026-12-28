@@ -184,7 +184,7 @@ bash scripts/setup-python.sh                                          # Linux / 
 
 > **注意：** 桌面应用需要在 `.env` 中配置至少一个 LLM API Key。Docling PDF 解析服务为可选，如可用会自动连接。
 >
-> **重要 — Python 运行环境：** 桌面应用的二进制本身仅运行 Rust 代码；联网搜索、PDF 解析和 Docling 服务均由 Python 脚本驱动，依赖第 3 步创建的 `~/.jcowork/venv` 虚拟环境（要求 Python 3.12+，安装 `playwright`、`pdftext`、`docling`、`sentence-transformers`，并下载 Playwright 所需的 Chromium 浏览器，首次约 300MB）。未执行第 3 步时，联网搜索会报错 `ModuleNotFoundError: No module named 'playwright'`。
+> **重要 — Python 运行环境：** 桌面应用的二进制本身仅运行 Rust 代码；联网搜索、PDF 解析和 Docling 服务均由 Python 脚本驱动，依赖第 3 步创建的 `~/.jcowork/venv` 虚拟环境（要求 Python 3.12+，安装 `beautifulsoup4`、`playwright`、`pdftext`、`docling`、`sentence-transformers`，并下载 Playwright 所需的 Chromium 浏览器，首次约 300MB）。未执行第 3 步时，联网搜索会报错 `ModuleNotFoundError: No module named 'bs4'`。
 >
 > 由于该虚拟环境位于应用数据目录内，**删除或重建 `~/.jcowork` 目录会将其一并删除**。此时重新运行安装脚本并重启应用即可恢复。详细说明与验证方式见[配置 Python 环境](#3-配置-python-环境用于网页搜索和-pdf-解析)。
 
@@ -266,7 +266,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup-python.ps1
 ```
 
 此命令会创建 Python 虚拟环境，包含：
-- **playwright** — 无头浏览器，用于网页搜索（搜狗 WAP + Bing 备用）
+- **beautifulsoup4** 和系统 **curl** — 并行检索搜狗、必应和 360，提取网页摘录。时效性问题会增加资讯检索，本地 Docling 可用时会参与语义排序。
 - **pdftext** — 离线 PDF 文本提取，用于报告解析
 
 脚本还会自动下载 Playwright 所需的 Chromium 浏览器（约 300MB），首次执行请保持网络畅通，耗时取决于网速。
@@ -280,7 +280,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup-python.ps1
 # 预期输出：包含 title/url 字段的 JSON 数组
 ```
 
-> **故障排查：** 若 Agent 搜索时报错（`web_search: failed to spawn process` 或 `ModuleNotFoundError: No module named 'playwright'`），说明 Python 环境缺失或损坏 —— 常见于删除或重建 `~/.jcowork` 应用数据目录后（`~/.jcowork/venv` 虚拟环境位于该目录内，会被一并删除）。重新运行上述安装脚本并重启应用即可恢复。
+> **故障排查：** 若 Agent 搜索时报错（`web_search: failed to spawn process` 或 `ModuleNotFoundError: No module named 'bs4'`），说明 Python 环境缺失或损坏 —— 常见于删除或重建 `~/.jcowork` 应用数据目录后（`~/.jcowork/venv` 虚拟环境位于该目录内，会被一并删除）。重新运行上述安装脚本并重启应用即可恢复。
 
 ### 4. 启动 Docling 服务（用于文档解析与语义搜索）
 

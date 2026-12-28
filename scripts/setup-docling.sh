@@ -79,7 +79,7 @@ fi
 
 # Phase 1b: playwright (web_search tool).
 echo "Installing playwright..."
-"${VENV_DIR}/bin/python" -m pip install --quiet playwright
+"${VENV_DIR}/bin/python" -m pip install --quiet beautifulsoup4 playwright
 
 echo "Installing Docling service dependencies (this may take several minutes)..."
 "${VENV_DIR}/bin/python" -m pip install --quiet -r "${REQ_FILE}"

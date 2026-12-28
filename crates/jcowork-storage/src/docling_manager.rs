@@ -760,7 +760,8 @@ except Exception as e:
 
         let child = std::process::Command::new(python)
             .args([
-                "-m", "uvicorn", "app:app",
+                // The embedding service may run from a signed, read-only app bundle.
+                "-B", "-m", "uvicorn", "app:app",
                 "--host", "127.0.0.1",
                 "--port", "50060",
             ])

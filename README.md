@@ -187,7 +187,7 @@ bash scripts/setup-python.sh                                          # Linux / 
 
 > **Note:** The desktop app requires at least one LLM API key configured in `.env`. The Docling PDF parsing service is optional and runs separately if available.
 >
-> **Important — Python runtime environment:** The desktop binary runs Rust code only; web search, PDF parsing, and the Docling service are driven by Python scripts through the venv at `~/.jcowork/venv` created by step 3 above (requires Python 3.12+; installs `playwright`, `pdftext`, `docling`, `sentence-transformers`, and downloads the Playwright Chromium browser — ~300MB on first run). Skip step 3 and web search fails with `ModuleNotFoundError: No module named 'playwright'`.
+> **Important — Python runtime environment:** The desktop binary runs Rust code only; web search, PDF parsing, and the Docling service are driven by Python scripts through the venv at `~/.jcowork/venv` created by step 3 above (requires Python 3.12+; installs `beautifulsoup4`, `playwright`, `pdftext`, `docling`, `sentence-transformers`, and downloads the Playwright Chromium browser — ~300MB on first run). Skip step 3 and web search fails with `ModuleNotFoundError: No module named 'bs4'`.
 >
 > Because the venv lives inside the app data directory, **deleting or recreating `~/.jcowork` also deletes it**. Re-run the setup script and restart the app to restore search. Details and verification: [Setup Python Environment](#3-setup-python-environment-for-web-search--document-parsing).
 
@@ -269,7 +269,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup-python.ps1
 ```
 
 This creates a Python venv with:
-- **playwright** — headless browser for web search (Sogou WAP + Bing fallback)
+- **beautifulsoup4** and system **curl** — parallel Sogou, Bing and 360 retrieval, news search and page excerpts. Local Docling embeddings are optional for ranking.
 - **docling** — IBM's document understanding library for PDF to Markdown conversion
 - **sentence-transformers** — local embedding model for semantic document search
 
@@ -284,7 +284,7 @@ The script also downloads the Chromium browser required by Playwright (~300MB). 
 # Expected output: a JSON array with title/url fields
 ```
 
-> **Troubleshooting:** if searches fail with `web_search: failed to spawn process` or `ModuleNotFoundError: No module named 'playwright'`, the Python environment is missing or broken. This commonly happens after deleting or recreating the `~/.jcowork` data directory, which also removes the `~/.jcowork/venv` venv inside it. Re-run the setup script above and restart the app.
+> **Troubleshooting:** if searches fail with `web_search: failed to spawn process` or `ModuleNotFoundError: No module named 'bs4'`, the Python environment is missing or broken. This commonly happens after deleting or recreating the `~/.jcowork` data directory, which also removes the `~/.jcowork/venv` venv inside it. Re-run the setup script above and restart the app.
 
 ### 4. Start Docling Service (for document parsing & vector search)
 

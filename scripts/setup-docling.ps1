@@ -101,7 +101,7 @@ if ($LASTEXITCODE -eq 0) {
 
 # Phase 1b: playwright (web_search tool). Skipped when a system Chrome exists.
 Write-Host "Installing playwright..."
-& $VenvPython -m pip install --quiet playwright
+& $VenvPython -m pip install --quiet beautifulsoup4 playwright
 
 Write-Host "Installing Docling service dependencies (this may take several minutes)..."
 & $VenvPython -m pip install --quiet -r $ReqFile
