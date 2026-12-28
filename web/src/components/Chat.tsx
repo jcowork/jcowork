@@ -1,4 +1,6 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import TurnProcess from './TurnProcess';
+import { beginReply, contextMessages, resumeReply, updateReply } from '../utils/chatTurn';
+import { Fragment, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useT } from '../i18n';
@@ -238,9 +240,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   const [alarmActive, setAlarmActive] = useState(false);
   // Background tasks delegated to the daemon for this conversation.
   const [tasks, setTasks] = useState<BackgroundTask[]>([]);
-  // History collapsing: by default only the most recent messages are shown;
-  // earlier ones sit behind a clickable expand toggle.
-  const [showFullHistory, setShowFullHistory] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const mountedRef = useRef(true);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -328,7 +327,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     setShowDocPicker(false);
     setShowUrlInput(false);
     setUrlInput('');
-    setShowFullHistory(false);
     setVoiceOpen(false);
     setTasks([]);
     broadcasterRef.current?.cancel();
@@ -425,7 +423,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       setConnected(true);
       // Restore conversation context: send persisted messages to the backend so
       // the model inherits the historical topic when continuing a chat.
-      const hist = loadMessages(userId, conversationId)
+      const hist = contextMessages(loadMessages(userId, conversationId))
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
         .map((m) => ({ role: m.role, content: m.content, kind: m.kind }));
       if (hist.length > 0) {
@@ -444,57 +442,31 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       // if the task is still running server-side, the reconnect will send
       // `task_resume` which re-enables the streaming state.
       setStreaming(false);
+      setMessages(prev => updateReply(prev, { type: 'interrupted' }));
       if (mountedRef.current) {
         setTimeout(connect, 3000);
       }
     };
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       const data = JSON.parse(event.data);
       // Track background activity so we can jump to the latest content on return
       if (!visibleRef.current) activityRef.current = true;
       if (data.type === 'text_delta') {
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant' && last.streaming) {
-            return [
-              ...prev.slice(0, -1),
-              { ...last, content: last.content + data.content },
-            ];
-          }
-          return [
-            ...prev,
-            { role: 'assistant', content: data.content, timestamp: Date.now(), streaming: true } as Message,
-          ];
-        });
+        setMessages(prev => updateReply(prev, { type: 'delta', content: data.content }));
       } else if (data.type === 'image_html') {
-        // Converted image HTML is delivered as its own finalized assistant
-        // message BEFORE the answer turn starts. It persists via the normal
-        // save path and is reloaded as conversation context on reconnect.
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: `🖼️ \`${data.name}\` ${t('imageHtmlConverted')}\n\n\`\`\`html\n${data.html}\n\`\`\``,
-            timestamp: Date.now(),
-            kind: 'image_html',
-          } as Message,
-        ]);
+        const content = `🖼️ \`${data.name}\` ${t('imageHtmlConverted')}\n\n\`\`\`html\n${data.html}\n\`\`\``;
+        setMessages(prev => updateReply(prev, { type: 'image', content }));
       } else if (data.type === 'done') {
         setStreaming(false);
         setStatusMsg('');
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant') {
-            return [...prev.slice(0, -1), { ...last, streaming: false }];
-          }
-          return prev;
-        });
+        setMessages(prev => updateReply(prev, { type: 'done' }));
         // 播报：once the turn completes, read the interface's spoken script.
         // Deferred so the persisted-messages mirror has flushed; gated on
         // visibility/account and never doubles the live voice call's TTS.
         window.setTimeout(() => {
           if (!broadcastOnRef.current || !visibleRef.current || !accountActiveRef.current || voiceOpenRef.current) return;
-          const last = [...messagesRef.current].reverse().find((m) => m.role === 'assistant' && !m.streaming);
+          const last = messagesRef.current.findLast(m => m.events && !m.streaming);
           if (!last) return;
           const fingerprint = `${last.timestamp}:${last.content.length}`;
           if (lastSpokenRef.current === fingerprint) return;
@@ -522,36 +494,14 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
             argsDisplay = '\nArguments: ' + String(data.arguments);
           }
         }
-        setMessages((prev) => [
-          ...prev,
-          { role: 'system', content: `Calling tool: ${data.name}${argsDisplay}`, timestamp: Date.now() },
-        ]);
+        setMessages(prev => updateReply(prev, { type: 'start', name: data.name, content: argsDisplay.trim() }));
       } else if (data.type === 'tool_call_end') {
         const result = typeof data.result === 'string' ? data.result : JSON.stringify(data.result ?? '', null, 2);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'system',
-            content: `Tool ${data.name} completed`,
-            details: result,
-            timestamp: Date.now(),
-          },
-        ]);
+        setMessages(prev => updateReply(prev, { type: 'end', name: data.name, content: result }));
       } else if (data.type === 'task_resume') {
-        // The server re-attached this connection to a background task that
-        // was started before a disconnect (e.g. app switch). Drop any partial
-        // replay from a previous attempt, then let the replayed events
-        // rebuild the streaming message. Converted-HTML delivery messages
-        // (kind: 'image_html') are final, not part of the replay — keep them.
         setStreaming(true);
-        setMessages((prev) => {
-          const lastUser = prev.map((m) => m.role).lastIndexOf('user');
-          if (lastUser < 0) return prev;
-          const kept = prev.slice(lastUser + 1).filter(
-            (m) => m.kind === 'image_html' || m.kind === 'task_result'
-          );
-          return [...prev.slice(0, lastUser + 1), ...kept];
-        });
+        const timestamp = Date.now();
+        setMessages(prev => resumeReply(prev, timestamp));
       } else if (data.type === 'reminder') {
         setMessages((prev) => [
           ...prev,
@@ -561,25 +511,18 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       } else if (data.type === 'stopped') {
         setStreaming(false);
         setStatusMsg(t('generationStopped'));
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant' && last.streaming) {
-            return [...prev.slice(0, -1), { ...last, streaming: false }];
-          }
-          return prev;
-        });
+        setMessages(prev => updateReply(prev, { type: 'interrupted' }));
         // Clear status after 2s
         setTimeout(() => setStatusMsg(''), 2000);
       } else if (data.type === 'error') {
         setStreaming(false);
         setStatusMsg('');
         setMessages((prev) => [
-          ...prev,
+          ...updateReply(prev, { type: 'interrupted' }),
           { role: 'system', content: `Error: ${data.message}`, timestamp: Date.now() },
         ]);
       } else if (data.type === 'status') {
-        // Show transient status message (CoT steps)
-        setStatusMsg(data.message || '');
+        if (data.message) setMessages(prev => updateReply(prev, { type: 'status', content: data.message }));
       } else if (
         data.type === 'task_list'
         || data.type === 'task_update'
@@ -694,8 +637,10 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   // Persist messages into the conversation store when they change
   useEffect(() => {
     messagesRef.current = messages;
-    // Don't save streaming or system tool messages
-    const toSave = messages.filter((m) => !m.streaming && m.role !== 'system');
+    // Preserve completed image conversions even while the reply is in flight.
+    const toSave = messages
+      .flatMap(m => m.streaming && m.events ? contextMessages([m]) : [m])
+      .filter(m => !m.streaming && m.role !== 'system');
     updateConvMessages(userId, conversationId, toSave);
   }, [userId, conversationId, messages]);
 
@@ -814,7 +759,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
         return;
       }
       const msg: Message = { role: 'user', content: evt.content, timestamp: Date.now() };
-      setMessages((prev) => [...prev, msg]);
+      setMessages((prev) => [...prev, msg, beginReply(msg.timestamp)]);
       setStreaming(true);
       onConversationsSync?.(userId, touchConversation(userId, conversationId));
     }
@@ -902,7 +847,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   const resyncHistory = () => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const hist = messagesRef.current
+    const hist = contextMessages(messagesRef.current)
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
       .map((m) => ({ role: m.role, content: m.content, kind: m.kind }));
     ws.send(JSON.stringify({ type: 'load_history', history: hist }));
@@ -942,7 +887,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       timestamp: Date.now(),
       images: images?.map((img) => img.data),
     };
-    setMessages((prev) => [...prev, msg]);
+    setMessages((prev) => [...prev, msg, beginReply(msg.timestamp)]);
     setStreaming(true);
 
     // Record the user input (drives title + 1h history rule)
@@ -1119,12 +1064,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     f.toLowerCase().includes(docPickerSearch.toLowerCase())
   );
 
-  // Older messages collapse behind an expand toggle; by default only the
-  // most recent HISTORY_VISIBLE_COUNT messages render.
-  const HISTORY_VISIBLE_COUNT = 3;
-  const collapsedCount = Math.max(0, messages.length - HISTORY_VISIBLE_COUNT);
-  const historyStartIdx = showFullHistory ? 0 : collapsedCount;
-
   // ── @mention autocomplete ──
   // Active while the input ends with (start-of-line or whitespace) + @token.
   const mentionMatch = input.match(/(^|\s)@(\S*)$/);
@@ -1239,33 +1178,14 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
 
       <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
         <div className="chat-messages-inner">
-        {collapsedCount > 0 && (
-          <div style={{ textAlign: 'center', marginBottom: 12 }}>
-            <button
-              onClick={() => setShowFullHistory(!showFullHistory)}
-              style={{
-                padding: '4px 14px',
-                borderRadius: 12,
-                border: '1px solid rgba(120,140,180,0.3)',
-                background: 'rgba(19,27,44,0.5)',
-                color: '#9cc0ff',
-                cursor: 'pointer',
-                fontSize: 12,
-              }}
-            >
-              {showFullHistory
-                ? `▾ ${t('collapseHistory')}`
-                : `▸ ${t('expandEarlierPrefix')}${collapsedCount}${t('expandEarlierSuffix')}`}
-            </button>
-          </div>
-        )}
-        {messages.slice(historyStartIdx).map((msg, idx) => {
-          const i = historyStartIdx + idx;
+        {messages.map((msg, i) => {
           const isUser = msg.role === 'user';
           const isSystem = msg.role === 'system';
           return (
-            <div
-              key={i}
+            <Fragment key={conversationId + ':' + i + ':' + msg.timestamp}>
+            {msg.events && <TurnProcess events={msg.events} running={!!msg.streaming}
+              draft={msg.streaming ? msg.content : ''} />}
+            {(!msg.events || (!msg.streaming && !!msg.content)) && <div
               style={{
                 marginBottom: 12,
                 padding: isUser ? '8px 12px' : '12px 16px',
@@ -1352,7 +1272,8 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
                   <CopyButton text={msg.content} />
                 </div>
               )}
-            </div>
+            </div>}
+            </Fragment>
           );
         })}
         <div ref={messagesEndRef} />
@@ -1362,7 +1283,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       {/* Daemon background tasks: live progress, cancel, full result */}
       <BackgroundTasks tasks={tasks} onCancel={cancelTask} />
 
-      {/* CoT Status Bar - shows current processing step */}
+      {/* Transient notifications */}
       {statusMsg && (
         <div style={{
           padding: '6px 16px',
@@ -1397,7 +1318,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
           <VoiceCall
             token={token}
             conversationId={conversationId}
-            history={messages
+            history={contextMessages(messages)
               .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim() && !m.streaming)
               .map((m) => ({ role: m.role, content: m.content }))}
             model={(() => {

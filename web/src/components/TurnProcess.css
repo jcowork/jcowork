@@ -1,0 +1,38 @@
+.turn-process {
+  width: min(100%, 620px);
+  box-sizing: border-box;
+  margin-bottom: 10px;
+  border: 1px solid rgba(120, 155, 210, .24);
+  border-radius: 12px;
+  background: rgba(25, 38, 59, .65);
+  color: #a9bddd;
+  font-size: 13px;
+}
+.turn-process button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.turn-process button:hover { background: #89afff0d; }
+.turn-process button[aria-expanded=true] svg { transform: rotate(180deg); }
+.turn-dot { width: 7px; height: 7px; border-radius: 50%; background: #8398b9; }
+.turn-dot.active { background: #79b5ff; box-shadow: 0 0 8px #508cff; }
+.turn-title { flex: 1; min-width: 0; overflow: hidden; line-height: 20px; }
+.turn-title span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.turn-count { font-variant-numeric: tabular-nums; color: #91a7ca; font-size: 12px; }
+.turn-process ol { margin: 0; padding: 0 16px 12px 42px; max-height: 45vh; overflow: auto; }
+.turn-process li { padding: 8px 0; overflow-wrap: anywhere; border-top: 1px solid #789bd21f; }
+.turn-process pre { margin: 6px 0 0; white-space: pre-wrap; font-size: 12px; color: #cad6eb; }
+@media (prefers-reduced-motion: no-preference) {
+  .turn-title span { animation: turn-slide .26s ease-out; }
+}
+@keyframes turn-slide { from { transform: translateY(100%); opacity: 0; } }

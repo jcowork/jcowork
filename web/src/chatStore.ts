@@ -1,3 +1,4 @@
+import type { TurnEvent } from './utils/chatTurn';
 // Multi-conversation chat storage (localStorage).
 //
 // Each conversation stores its messages plus lastInputAt (timestamp of the
@@ -10,6 +11,7 @@ export interface Message {
   content: string;
   timestamp: number;
   streaming?: boolean;
+  events?: TurnEvent[];
   details?: string;
   images?: string[]; // data URLs of attached images (user messages)
   kind?: string; // 'image_html' marks assistant messages that deliver converted image HTML; 'task_result' marks persisted background task notices
