@@ -97,6 +97,7 @@ export function useDictation(opts: DictationOptions): DictationControl {
       return;
     }
     if (!optsRef.current.enabled || !optsRef.current.token) return;
+    disarm();
     teardown();
     baseRef.current = optsRef.current.readInput();
     partialRef.current = '';
@@ -118,7 +119,13 @@ export function useDictation(opts: DictationOptions): DictationControl {
         if (clientRef.current !== client) return;
         teardown();
         disarm();
-        optsRef.current.onError(msg === 'MIC_DENIED' ? tRef.current('voiceMicDenied') : msg);
+        const t = tRef.current;
+        optsRef.current.onError(
+          msg === 'MIC_DENIED' ? t('voiceMicDenied')
+          : msg === 'CAPTURE_FAILED' ? t('dictationCaptureFailed')
+          : msg === 'CONNECTION_FAILED' ? t('dictationConnectionFailed')
+          : msg,
+        );
       },
       onClose: () => {
         if (clientRef.current !== client) return;

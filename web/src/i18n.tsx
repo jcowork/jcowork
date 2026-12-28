@@ -322,6 +322,8 @@ const translations = {
     voiceHangup: '挂断',
     dictation: '语音输入',
     dictationStop: '停止语音输入',
+    dictationConnectionFailed: '语音识别连接失败，请检查语音服务后重试',
+    dictationCaptureFailed: '无法启动录音，请检查音频设备后重试',
     dictationAutoSend: '秒后自动发送',
     dictationCancelAuto: '取消自动发送',
     // Generative UI + broadcast
@@ -1044,6 +1046,8 @@ const translations = {
     voiceHangup: 'Hang up',
     dictation: 'Dictate',
     dictationStop: 'Stop dictation',
+    dictationConnectionFailed: 'Speech recognition disconnected. Check the voice service and retry.',
+    dictationCaptureFailed: 'Unable to record. Check your audio device and retry.',
     dictationAutoSend: 's to auto-send',
     dictationCancelAuto: 'Cancel auto-send',
     // Generative UI + broadcast

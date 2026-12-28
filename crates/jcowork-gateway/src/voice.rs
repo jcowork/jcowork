@@ -1815,6 +1815,33 @@ async fn hybrid_voice_ws_handler(
     drop(tts);
 }
 
+// The WebSocket handshake alone doesn't mean the recognizer accepted the
+// session. Wait for session.updated (cloud) or ready (local) before flushing PCM.
+async fn ready_recognizer(cfg: &VoiceConfig) -> anyhow::Result<(AsrSession, mpsc::Receiver<AsrEvent>)> {
+    let (session, mut rx) = AsrSession::connect(cfg).await?;
+    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        Ok(Some(AsrEvent::Ready)) => Ok((session, rx)),
+        Ok(Some(AsrEvent::Error(e))) => anyhow::bail!("{e}"),
+        Err(_) => anyhow::bail!("语音识别服务响应超时"),
+        _ => anyhow::bail!("语音识别服务未就绪"),
+    }
+}
+
+async fn start_dictation(cfg: &VoiceConfig) -> anyhow::Result<(AsrSession, mpsc::Receiver<AsrEvent>, bool)> {
+    match ready_recognizer(cfg).await {
+        Ok((session, rx)) => Ok((session, rx, false)),
+        Err(e) if !cfg.prefer_local() && !cfg.local_asr_url.trim().is_empty() => {
+            let mut local = cfg.clone();
+            local.backend = "local".into();
+            let (session, rx) = ready_recognizer(&local).await.map_err(|local_err| {
+                anyhow::anyhow!("云端识别失败（{e}），本地识别也不可用（{local_err}）")
+            })?;
+            Ok((session, rx, true))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Dictation-only voice channel (`/api/voice/dictation`).
 ///
 /// Streams browser mic PCM to the ASR session and returns `partial` /
@@ -1855,7 +1882,7 @@ pub async fn dictation_ws_handler(ws: WebSocket, user_id: String, state: AppStat
         }
     }
 
-    let (asr, mut asr_rx, fell_back) = match AsrSession::connect_with_fallback(&voice_cfg).await {
+    let (asr, mut asr_rx, fell_back) = match start_dictation(&voice_cfg).await {
         Ok(v) => v,
         Err(e) => {
             send_ev(&mut ws_sender, serde_json::json!({
@@ -1908,8 +1935,21 @@ pub async fn dictation_ws_handler(ws: WebSocket, user_id: String, state: AppStat
                             .await;
                     }
                 }
+                Some(AsrEvent::Error(e)) => {
+                    send_ev(&mut ws_sender, serde_json::json!({
+                        "type": "error", "message": format!("语音识别失败: {e}"),
+                    })).await;
+                    break;
+                }
+                Some(AsrEvent::Closed) | None => {
+                    if !stopping {
+                        send_ev(&mut ws_sender, serde_json::json!({
+                            "type": "error", "message": "语音识别连接已中断，请重试",
+                        })).await;
+                    }
+                    break;
+                }
                 Some(_) => {}
-                None => break,
             },
             _ = tokio::time::sleep_until(grace), if stopping => break,
         }
@@ -1920,6 +1960,30 @@ pub async fn dictation_ws_handler(ws: WebSocket, user_id: String, state: AppStat
 mod tests {
     use super::*;
     use jcowork_llm::provider::{ChatResponse, ChatStream, MockLlmProvider, ToolDefinition, Usage};
+
+    #[tokio::test]
+    async fn dictation_retries_locally_when_cloud_rejects_session_after_upgrade() {
+        async fn endpoint(reply: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                ws.send(tokio_tungstenite::tungstenite::Message::text(reply)).await.unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+            format!("ws://{addr}/")
+        }
+
+        let mut cfg = VoiceConfig::from_env();
+        cfg.backend = "cloud".into();
+        cfg.api_key = "test".into();
+        cfg.asr_url = endpoint(r#"{"type":"error","error":{"message":"rejected"}}"#).await;
+        cfg.local_asr_url = endpoint(r#"{"type":"ready"}"#).await;
+        let (session, _, fell_back) = start_dictation(&cfg).await.unwrap();
+        assert!(fell_back);
+        assert_eq!(session.backend(), "local");
+    }
 
     struct FailingProvider;
 

@@ -138,7 +138,7 @@ impl OmniAsrClient {
                             .try_send(serde_json::json!({"type": "response.cancel"}).to_string());
                         None
                     }
-                    "error" => Some(AsrEvent::Error(
+                    "error" | "conversation.item.input_audio_transcription.failed" => Some(AsrEvent::Error(
                         v["error"]["message"]
                             .as_str()
                             .or_else(|| v["error"].as_str())

@@ -30,6 +30,10 @@ export class DictationClient {
   private workletUrl: string | null = null;
   private closed = false;
   private ready = false;
+  private stopping = false;
+  private pending: ArrayBuffer[] = [];
+  private timeout?: number;
+  private captureTimeout?: number;
   private token: string;
   private cb: DictationCallbacks;
 
@@ -40,20 +44,52 @@ export class DictationClient {
 
   /** Open the socket and start mic capture. Call from a user gesture. */
   async start(): Promise<void> {
-    // Mic permission first so a denial fails fast before any WS traffic.
+    // WebKit may suspend contexts created after a network round trip.
+    // Resume inside the click, and capture while the recognizer connects.
+    try {
+      const ctx = new AudioContext();
+      this.captureCtx = ctx;
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => this.fail('CAPTURE_FAILED'));
+    } catch {
+      this.fail('CAPTURE_FAILED');
+      return;
+    }
+    if (this.closed) return;
     try {
       this.micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
     } catch {
-      this.cb.onError?.('MIC_DENIED');
+      this.fail('MIC_DENIED');
       return;
     }
     if (this.closed) {
-      this.micStream.getTracks().forEach((t) => t.stop());
+      this.stopCapture();
       return;
     }
 
+    this.captureTimeout = window.setTimeout(() => this.fail('CAPTURE_FAILED'), 5000);
+    this.timeout = window.setTimeout(() => this.fail('CONNECTION_FAILED'), 25000);
+    try {
+      this.connect();
+    } catch {
+      this.fail('CONNECTION_FAILED');
+      return;
+    }
+    try {
+      await this.startCapture();
+    } catch {
+      if (!this.stopping) this.fail('CAPTURE_FAILED');
+    }
+  }
+
+  private fail(message: string): void {
+    if (this.closed) return;
+    this.close();
+    this.cb.onError?.(message);
+  }
+
+  private connect(): void {
     const query = `token=${encodeURIComponent(this.token)}`;
     const wsUrl = WS_BASE
       ? `${WS_BASE}/api/voice/dictation?${query}`
@@ -62,10 +98,10 @@ export class DictationClient {
     this.ws = ws;
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'start' }));
+      if (!this.closed) ws.send(JSON.stringify({ type: 'start' }));
     };
     ws.onmessage = (event) => {
-      if (typeof event.data !== 'string') return;
+      if (this.closed || typeof event.data !== 'string') return;
       let data: { type?: string; text?: string; backend?: string; message?: string };
       try {
         data = JSON.parse(event.data);
@@ -74,12 +110,19 @@ export class DictationClient {
       }
       switch (data.type) {
         case 'ready':
+          if (this.ready) return;
+          window.clearTimeout(this.timeout);
           this.ready = true;
-          this.cb.onReady?.(data.backend ?? '');
-          this.startCapture().catch(() => {
-            this.cb.onError?.('MIC_DENIED');
-            this.close();
-          });
+          // Keep each message under 200 ms and the burst under 256 messages.
+          for (let i = 0; i < this.pending.length; i += 4) {
+            const frames = this.pending.slice(i, i + 4);
+            const batch = new Uint8Array(frames.length * 1280);
+            frames.forEach((f, j) => batch.set(new Uint8Array(f), j * 1280));
+            ws.send(batch);
+          }
+          this.pending = [];
+          if (this.stopping) ws.send(JSON.stringify({ type: 'stop' }));
+          else this.cb.onReady?.(data.backend ?? '');
           break;
         case 'partial':
           this.cb.onPartial?.(data.text ?? '');
@@ -88,15 +131,17 @@ export class DictationClient {
           this.cb.onFinal?.(data.text ?? '');
           break;
         case 'error':
-          this.cb.onError?.(data.message ?? 'Unknown error');
+          this.fail(data.message || 'CONNECTION_FAILED');
           break;
         default:
           break;
       }
     };
+    ws.onerror = () => this.fail('CONNECTION_FAILED');
     ws.onclose = () => {
-      this.ready = false;
-      this.stopCapture();
+      if (this.closed) return;
+      if (!this.stopping) return this.fail('CONNECTION_FAILED');
+      this.close();
       this.cb.onClose?.();
     };
   }
@@ -105,8 +150,15 @@ export class DictationClient {
    *  The socket stays open for the grace window so the last utterance
    *  still lands in the composer; onClose fires when the server closes. */
   stop(): void {
+    if (this.stopping || this.closed) return;
+    this.stopping = true;
     this.stopCapture();
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (!this.ready && !this.pending.length) {
+      this.close();
+      this.cb.onClose?.();
+      return;
+    }
+    if (this.ready && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'stop' }));
     }
   }
@@ -114,6 +166,8 @@ export class DictationClient {
   /** Full teardown — trailing transcripts are discarded. */
   close(): void {
     this.closed = true;
+    window.clearTimeout(this.timeout);
+    this.pending = [];
     this.ready = false;
     this.stopCapture();
     this.ws?.close();
@@ -121,6 +175,7 @@ export class DictationClient {
   }
 
   private stopCapture(): void {
+    window.clearTimeout(this.captureTimeout);
     this.micStream?.getTracks().forEach((t) => t.stop());
     this.micStream = null;
     this.workletNode?.disconnect();
@@ -135,20 +190,27 @@ export class DictationClient {
   }
 
   private async startCapture(): Promise<void> {
-    if (!this.micStream) return;
-    const ctx = new AudioContext();
-    this.captureCtx = ctx;
-    if (ctx.state === 'suspended') await ctx.resume();
+    const ctx = this.captureCtx;
+    if (!this.micStream || !ctx) return;
     const url = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
     this.workletUrl = url;
     await ctx.audioWorklet.addModule(url);
-    if (this.closed) return;
+    if (this.closed || this.stopping) return;
     const source = ctx.createMediaStreamSource(this.micStream);
     const node = new AudioWorkletNode(ctx, 'pcm-capture');
     this.workletNode = node;
+    node.onprocessorerror = () => this.fail('CAPTURE_FAILED');
     node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-      if (!this.ready) return;
-      if (this.ws?.readyState === WebSocket.OPEN) {
+      if (this.closed || this.stopping) return;
+      if (this.captureTimeout != null) {
+        window.clearTimeout(this.captureTimeout);
+        this.captureTimeout = undefined;
+      }
+      if (!this.ready) {
+        // Batch the backlog so it fits the gateway's bounded ASR queue.
+        if (this.pending.length >= 625) return this.fail('CONNECTION_FAILED');
+        this.pending.push(e.data);
+      } else if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(e.data);
       }
     };

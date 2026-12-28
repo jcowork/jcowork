@@ -457,7 +457,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
           {(statusMsg || streaming) && (
             <div className="qp-status">
               <span className="qp-stream-dot" />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{statusMsg || t('quickThinking')}</span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: streaming ? 'nowrap' : 'normal', overflowWrap: 'anywhere' }}>{statusMsg || t('quickThinking')}</span>
             </div>
           )}
 
@@ -495,7 +495,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
               <MicButton
                 listening={dictation.listening}
                 disabled={!connected || !engineReady || streaming}
-                onClick={dictation.toggle}
+                onClick={() => { setStatusMsg(''); dictation.toggle(); }}
               />
               {dictation.countdown != null && (
                 <DictationChip seconds={dictation.countdown} onCancel={dictation.cancel} />

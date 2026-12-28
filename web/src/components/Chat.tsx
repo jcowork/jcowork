@@ -1933,7 +1933,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
             />
             <MicButton
               listening={dictation.listening}
-              disabled={!connected || streaming}
+              disabled={!connected || !engineReady || streaming || !token}
               onClick={dictation.toggle}
             />
             {dictation.countdown != null && (
