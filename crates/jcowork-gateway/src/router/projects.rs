@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
 };
 use tokio::sync::Mutex;
@@ -87,12 +87,47 @@ struct Project {
     due: String,
     archived: bool,
     members: Vec<Contact>,
-    group: Option<Contact>,
+    #[serde(alias = "group", deserialize_with = "read_groups")]
+    groups: Vec<Contact>,
     bases: Vec<String>,
     tasks: Vec<Task>,
     history: Vec<Value>,
 }
+// Old projects stored a nullable single "group". Save only "groups" on the next edit.
+fn read_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Contact>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Groups {
+        Many(Vec<Contact>),
+        One(Option<Contact>),
+    }
+    Ok(match Groups::deserialize(d)? {
+        Groups::Many(groups) => groups,
+        Groups::One(group) => group.into_iter().collect(),
+    })
+}
+
 impl Project {
+    fn group(&self, id: &str) -> Result<&Contact> {
+        if id.is_empty() && self.groups.len() == 1 {
+            return Ok(&self.groups[0]);
+        }
+        self.groups.iter().find(|g| g.id == id).context("请选择已绑定的工作群")
+    }
+
+    fn bind_groups(&mut self, groups: Vec<Contact>) -> Result<Vec<Contact>> {
+        let mut added = vec![];
+        for g in groups {
+            ensure!(ident(&g.id)?.starts_with("oc_") && !g.name.trim().is_empty(), "请选择飞书群");
+            if !self.groups.iter().any(|old| old.id == g.id) {
+                self.groups.push(g.clone());
+                added.push(g);
+            }
+        }
+        ensure!(!added.is_empty(), "所选工作群已绑定或为空");
+        Ok(added)
+    }
+
     fn summary(&self) -> Value {
         json!({"id":self.id,"rev":self.rev,"name":self.name,"archived":self.archived,"due":self.due,"total":self.tasks.len(),"closed":self.tasks.iter().filter(|t|t.status=="closed").count()})
     }
@@ -319,6 +354,44 @@ async fn directory_get(
         code
     );
     Ok(body["data"].clone())
+}
+
+// Fetch every page before merging, so a failed read cannot leave a partial roster.
+async fn import_members(api: &Feishu, groups: &[Contact], members: &mut Vec<Contact>) -> Result<usize> {
+    let mut known: BTreeSet<String> = members.iter().map(|m| m.id.clone()).collect();
+    let mut added = Vec::new();
+    for group in groups {
+        let url = format!("/im/v1/chats/{}/members", ident(&group.id)?);
+        let mut tokens = BTreeSet::new();
+        let mut page = String::new();
+        loop {
+            let mut args = vec![("page_size", "50"), ("member_id_type", "open_id")];
+            if !page.is_empty() {
+                args.push(("page_token", &page));
+            }
+            let data = directory_get(api, "groupMembers", &url, &args)
+                .await.map_err(|e| anyhow::anyhow!("{} 导入失败：{e}", group.name))?;
+            ensure!(data["items"].is_array(), "{} 群成员列表异常", group.name);
+            for item in entries(&data, "member_id") {
+                let id = string(&item, "id");
+                if id.starts_with("ou_") && ident(id).is_ok() && known.insert(id.to_owned()) {
+                    added.push(Contact {
+                        id: id.to_owned(),
+                        name: string(&item, "name").to_owned(),
+                        role: "项目成员".into(),
+                    });
+                }
+            }
+            if data["has_more"] != true {
+                break;
+            }
+            page = string(&data, "page_token").to_owned();
+            ensure!(!page.is_empty() && tokens.insert(page.clone()), "{} 群成员分页异常", group.name);
+        }
+    }
+    let count = added.len();
+    members.extend(added);
+    Ok(count)
 }
 
 fn entries(data: &Value, key: &str) -> Vec<Value> {
@@ -566,23 +639,35 @@ async fn apply(
             p.archived = false;
             "恢复项目".into()
         }
-        "member" | "group" => {
+        "member" => {
             let person: Contact = serde_json::from_value(d.clone())?;
-            ident(&person.id)?;
-            ensure!(!person.name.is_empty(), "请选择飞书联系人或群聊");
+            ensure!(ident(&person.id)?.starts_with("ou_") && !person.name.is_empty(), "请从飞书选择联系人");
             key.clear();
-            if c.action == "member" {
-                ensure!(person.id.starts_with("ou_"), "请从飞书选择联系人");
-                let text = format!("设置成员 {} · {}", person.name, person.role);
-                p.members.retain(|m| m.id != person.id);
-                p.members.push(person);
-                text
+            let text = format!("设置成员 {} · {}", person.name, person.role);
+            p.members.retain(|m| m.id != person.id);
+            p.members.push(person);
+            text
+        }
+        "group" | "syncGroup" => {
+            let syncing = c.action == "syncGroup";
+            let groups = if syncing {
+                vec![p.group(&key)?.clone()]
             } else {
-                ensure!(person.id.starts_with("oc_"), "请选择飞书群");
-                let text = format!("绑定工作群 {}", person.name);
-                p.group = Some(person);
-                text
+                let incoming = match d.get("groups") {
+                    Some(list) => serde_json::from_value(list.clone())?,
+                    None => vec![serde_json::from_value(d.clone())?],
+                };
+                p.bind_groups(incoming)?
+            };
+            key.clear();
+            let names = groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join("、");
+            let mut text = format!("{}工作群 {}", if syncing { "同步" } else { "绑定" }, names);
+            if syncing || d["importMembers"] != false {
+                let api = Feishu::for_user(state, user).await?;
+                let count = import_members(&api, &groups, &mut p.members).await?;
+                text.push_str(&format!("，新增 {count} 位项目成员"));
             }
+            text
         }
         "removeMember" => {
             ensure!(
@@ -598,8 +683,10 @@ async fn apply(
             format!("移除成员 {}", p.members.remove(i).name)
         }
         "unlinkGroup" => {
-            p.group = None;
-            "解除工作群关联".into()
+            let group = p.group(&key)?.clone();
+            p.groups.retain(|g| g.id != group.id);
+            key.clear();
+            format!("解除工作群关联 {}", group.name)
         }
         "base" | "unlinkBase" => {
             let name = get("name");
@@ -733,7 +820,7 @@ async fn apply(
         }
         "report" | "remind" => {
             let (kind, to, who) = if c.action == "report" {
-                let g = p.group.as_ref().context("请先绑定工作群")?;
+                let g = p.group(get("groupId"))?;
                 ("chat_id", &g.id, &g.name)
             } else {
                 let t = p.tasks.iter().find(|t| t.id == key).context("任务不存在")?;
@@ -827,6 +914,66 @@ mod tests {
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+
+    #[test]
+    fn legacy_group_and_explicit_recipients() -> Result<()> {
+        let mut p: Project = serde_json::from_value(json!({"group":{"id":"oc_old","name":"旧群"}}))?;
+        assert_eq!(p.group("")?.id, "oc_old");
+        let new = Contact { id: "oc_new".into(), name: "新群".into(), ..Default::default() };
+        let added = p.bind_groups(vec![p.groups[0].clone(), new.clone(), new])?;
+        assert_eq!(added.len(), 1);
+        let stored = json!(p);
+        assert!(stored.get("group").is_none());
+        let restored: Project = serde_json::from_value(stored)?;
+        assert_eq!(restored.groups.len(), 2);
+        assert!(restored.group("").is_err());
+        assert!(restored.group("oc_unknown").is_err());
+        assert_eq!(restored.group("oc_new")?.name, "新群");
+        assert!(serde_json::from_value::<Project>(json!({"group":null}))?.groups.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_paged_groups_preserves_roles_and_is_atomic() -> Result<()> {
+        use axum::{routing::get, Router};
+        let svc = Router::new().route("/im/v1/chats/{id}/members", get(
+            |Path(id): Path<String>, Query(q): Query<BTreeMap<String, String>>| async move {
+                assert_eq!(q["member_id_type"], "open_id");
+                let data = match (id.as_str(), q.get("page_token").map(String::as_str)) {
+                    ("oc_a", None) => json!({"has_more":true,"page_token":"p2","items":[
+                        {"member_id":"ou_old","name":"旧成员"},{"member_id":"ou_a","name":"甲"}]}),
+                    ("oc_a", Some("p2")) => json!({"items":[{"member_id":"ou_b","name":"乙"}]}),
+                    ("oc_b", _) => json!({"items":[{"member_id":"ou_b"},{"member_id":"ou_c","name":"丙"},
+                        {"member_id":"bot_1"},{"member_id":"ou_left","status":{"is_resigned":true}}]}),
+                    ("oc_loop", _) => json!({"items":[],"has_more":true,"page_token":"same"}),
+                    _ => return Json(json!({"code":99991672})),
+                };
+                Json(json!({"code":0,"data":data}))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let api = Feishu {
+            base: format!("http://{}", listener.local_addr()?),
+            http: reqwest::Client::builder().no_proxy().build()?,
+            token: "mock".into(),
+        };
+        let worker = tokio::spawn(async move { axum::serve(listener, svc).await.unwrap() });
+        let group = |id: &str| Contact { id: id.into(), name: id.into(), ..Default::default() };
+        let mut members = vec![Contact { id: "ou_old".into(), name: "原名".into(), role: "经理".into() }];
+        for invalid in ["oc_denied", "oc_loop"] {
+            assert!(import_members(&api, &[group("oc_a"),group(invalid)], &mut members).await.is_err());
+            assert_eq!(members.len(), 1);
+        }
+        let groups = [group("oc_a"),group("oc_b")];
+        assert_eq!(import_members(&api, &groups, &mut members).await?, 3);
+        assert_eq!(import_members(&api, &groups, &mut members).await?, 0);
+        assert_eq!(members[0].role, "经理");
+        assert_eq!(members[0].name, "原名");
+        assert_eq!(members[2].name, "乙");
+        assert_eq!(members[3].role, "项目成员");
+        worker.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn limited_scope_resolves_people_without_root_department() {

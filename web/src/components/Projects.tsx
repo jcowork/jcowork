@@ -34,7 +34,7 @@ type Project = Details & {
   rev: number;
   archived: boolean;
   members: Contact[];
-  group: Contact | null;
+  groups: Contact[];
   bases: string[];
   tasks: Task[];
   history: Log[];
@@ -165,6 +165,7 @@ export default function Projects({
   const [modal, setModal] = useState<Modal | null>(null);
   const [details, setDetails] = useState(empty);
   const [task, setTask] = useState(blank);
+  const [reportGroup, setReportGroup] = useState('');
   const [person, setPerson] = useState<Contact | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('');
@@ -280,7 +281,8 @@ export default function Projects({
         setDocs([]);
       }
       setNotice(
-        next.notification === 'sent' ? '任务已保存，已向负责人发送飞书私信'
+        action === 'group' || action === 'syncGroup' ? next.history.at(-1)?.text || '已保存'
+          : next.notification === 'sent' ? '任务已保存，已向负责人发送飞书私信'
           : next.notification === 'pending' ? '任务已保存，飞书私信待重试，请检查飞书配置和消息权限'
           : ['report', 'remind'].includes(action)
           ? '飞书消息已发送'
@@ -296,6 +298,7 @@ export default function Projects({
   }
   const tasks = p?.tasks || [];
   const members = p?.members || [];
+  const groups = p?.groups || [];
   const names = new Map(members.map((m) => [m.id, m.name]));
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const stages = [...new Set(tasks.map((t) => t.stage).filter(Boolean))];
@@ -337,6 +340,7 @@ export default function Projects({
   function message(t?: Task) {
     if (!p) return;
     if (t) setTask(t);
+    if (!t) setReportGroup(groups.length === 1 ? groups[0].id : '');
     open(t ? '提醒负责人' : '发送项目周报');
     setNote(
       t
@@ -513,7 +517,7 @@ export default function Projects({
                 {p.goal && <p>{p.goal}</p>}
                 <small>
                   {p.start || '未设开始日'} — {p.due || '未设截止日'} · {members.length} 位成员 ·{' '}
-                  {p.group?.name || '未绑定工作群'}
+                  {groups.length ? groups.map(g => g.name).join('、') : '未绑定工作群'}
                 </small>
               </div>
               <div className="pj-row">
@@ -529,7 +533,7 @@ export default function Projects({
                     >
                       项目设置
                     </button>
-                    {p.group && <button onClick={() => message()}>发送周报</button>}
+                    {groups.length > 0 && <button onClick={() => message()}>发送周报</button>}
                     <button
                       className="primary"
                       onClick={() => edit({ ...blank, stage, owner: owner === 'none' ? '' : owner })}
@@ -787,25 +791,24 @@ export default function Projects({
             <>
               <div className="pj-panel">
                 <div className="pj-line">
-                  <h3>飞书工作群</h3>
-                  <span>{p.group?.name || '未关联'}</span>
-                  {active && (
-                    <div className="pj-row">
-                      {p.group && (
-                        <button
-                          onClick={() => {
-                            if (confirm('解除工作群关联？')) void change('unlinkGroup');
-                          }}
-                        >
-                          解除
-                        </button>
-                      )}
-                      <button onClick={() => open('绑定工作群')}>
-                        {p.group ? '更换工作群' : '绑定工作群'}
-                      </button>
-                    </div>
-                  )}
+                  <h3>飞书工作群 · {groups.length}</h3>
+                  {active && <button onClick={() => open('绑定工作群')}>＋ 绑定工作群</button>}
                 </div>
+                <p className="pj-muted">绑定时默认添加群成员。后续可手动同步新增成员，解除关联不会移除项目成员。</p>
+                {groups.map(g => (
+                  <div className="pj-line pj-member" key={g.id}>
+                    <b>{g.name}</b>
+                    <small>…{g.id.slice(-6)}</small>
+                    {active && (
+                      <div className="pj-row">
+                        <button disabled={busy} onClick={() => void change('syncGroup', { id: g.id })}>同步群成员</button>
+                        <button disabled={busy} onClick={() => {
+                          if (confirm('解除与「' + g.name + '」的关联？项目成员将保留。')) void change('unlinkGroup', { id: g.id });
+                        }}>解除关联</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
               <div className="pj-panel">
                 <div className="pj-line">
@@ -1241,8 +1244,9 @@ export default function Projects({
                   token={token}
                   groups={modal === '绑定工作群'}
                   members={members}
-                  group={p?.group}
-                  choose={(x) => void change(modal === '添加成员' ? 'member' : 'group', x)}
+                  bound={groups}
+                  bind={(selected, importMembers) => void change('group', { groups: selected, importMembers })}
+                  choose={(x) => void change('member', x)}
                 />
               )}
               {modal === '编辑角色' && person && (
@@ -1304,19 +1308,26 @@ export default function Projects({
               )}
               {['发送项目周报', '提醒负责人', '记录跟进'].includes(modal) && (
                 <>
+                  {modal === '发送项目周报' && (
+                    <label>收件群
+                      <select value={reportGroup} onChange={e => setReportGroup(e.target.value)}>
+                        <option value="">请选择收件群</option>
+                        {groups.map(g => <option key={g.id} value={g.id}>{g.name} · …{g.id.slice(-6)}</option>)}
+                      </select>
+                    </label>
+                  )}
                   <label>
-                    {modal === '记录跟进'
-                      ? '项目进展、风险或决策'
-                      : '收件人 · ' + (modal === '发送项目周报' ? p?.group?.name : userName(task))}
+                    {modal === '记录跟进' ? '项目进展、风险或决策'
+                      : modal === '发送项目周报' ? '周报内容' : '收件人 · ' + userName(task)}
                     <textarea rows={10} value={note} onChange={(e) => setNote(e.target.value)} />
                   </label>
                   <button
                     className="primary"
-                    disabled={!note.trim()}
+                    disabled={!note.trim() || (modal === '发送项目周报' && !reportGroup)}
                     onClick={() =>
                       void change(
                         modal === '记录跟进' ? 'note' : modal === '发送项目周报' ? 'report' : 'remind',
-                        { id: modal === '提醒负责人' ? task.id : '', note },
+                        modal === '发送项目周报' ? { groupId: reportGroup, note } : { id: modal === '提醒负责人' ? task.id : '', note },
                       )
                     }
                   >
