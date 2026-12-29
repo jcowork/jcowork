@@ -24,6 +24,7 @@ pub struct FeishuClient {
     base_url: String,
     http: reqwest::Client,
     token_cache: Arc<RwLock<Option<CachedToken>>>,
+    bot_id: Arc<tokio::sync::OnceCell<String>>,
 }
 
 /// Response from tenant_access_token API.
@@ -73,7 +74,26 @@ impl FeishuClient {
             base_url,
             http,
             token_cache: Arc::new(RwLock::new(None)),
+            bot_id: Arc::default(),
         }
+    }
+
+    /// Cache only successful lookups, scoped to this app's credentials.
+    pub async fn bot_open_id(&self) -> Result<&str> {
+        let id = self.bot_id.get_or_try_init(|| async {
+            let token = self.get_tenant_token().await?;
+            let info: serde_json::Value = self.http
+                .get(format!("{}/open-apis/bot/v3/info", self.base_url))
+                .bearer_auth(token)
+                .timeout(std::time::Duration::from_secs(5))
+                .send().await?.error_for_status()?.json().await?;
+            anyhow::ensure!(info["code"] == 0, "Feishu bot info unavailable");
+            info["bot"]["open_id"].as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("Feishu bot open_id missing"))
+        }).await?;
+        Ok(id)
     }
 
     pub fn app_id(&self) -> &str {

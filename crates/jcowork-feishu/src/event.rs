@@ -57,6 +57,7 @@ pub struct EventMessage {
     pub chat_type: Option<String>,
     pub message_type: Option<String>,
     pub content: Option<String>,
+    pub mentions: Option<Vec<serde_json::Value>>,
     pub create_time: Option<String>,
 }
 
@@ -64,9 +65,7 @@ pub struct EventMessage {
 #[derive(Debug, Clone)]
 pub struct ParsedMessage {
     pub open_id: String,
-    pub chat_id: String,
-    pub message_id: String,
-    pub text: String,
+    pub message: BotEvent,
 }
 
 impl FeishuEvent {
@@ -93,9 +92,15 @@ impl FeishuEvent {
 
         Some(ParsedMessage {
             open_id,
-            chat_id,
-            message_id,
-            text,
+            message: BotEvent {
+                chat_id,
+                message_id,
+                chat_type: event.message.chat_type.clone()?,
+                message_type: msg_type.into(),
+                content: text,
+                sender_type: event.sender.sender_type.clone(),
+                mentions: event.message.mentions.clone().unwrap_or_default(),
+            },
         })
     }
 }
@@ -105,13 +110,7 @@ impl FeishuEvent {
 fn extract_text_from_content(content: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(content).ok()?;
     let text = parsed.get("text")?.as_str()?;
-    // Strip @bot mention prefix if present (e.g., "@_user_1 hello" → "hello")
-    let cleaned = text
-        .trim()
-        .trim_start_matches(|c: char| c == '@')
-        .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
-        .trim();
-    Some(if cleaned.is_empty() { text.trim().to_string() } else { cleaned.to_string() })
+    Some(text.trim().to_owned())
 }
 
 /// One message event emitted by `lark-cli event consume` (NDJSON).
@@ -131,20 +130,69 @@ pub struct BotEvent {
 }
 
 impl BotEvent {
-    /// Group chats only get an answer when the bot was mentioned — the
-    /// official CLI guide warns against acting on every group message.
-    /// Messages from other bots are ignored so two bots cannot loop.
-    pub fn should_answer(&self) -> bool {
-        if self.sender_type.as_deref() == Some("bot") {
+    // Require a structured mention. Display names and typed @text are not identities.
+    fn sole_mention(&self) -> Option<&str> {
+        let [mention] = self.mentions.as_slice() else {
+            return None;
+        };
+        // Some event versions leave @all in the body without a mentions entry.
+        if [
+            "@_all",
+            "@所有人",
+            "@全体成员",
+            "@all",
+            "user_id=\"all\"",
+            "\"user_id\":\"all\"",
+        ]
+        .iter()
+        .any(|marker| self.content.contains(marker))
+        {
+            return None;
+        }
+        mention
+            .pointer("/id/open_id")
+            .or_else(|| mention.get("open_id"))
+            .or_else(|| mention.get("id"))
+            .unwrap_or(mention)
+            .as_str()
+            .filter(|id| id.starts_with("ou_"))
+    }
+
+    pub async fn should_answer(&self, client: &crate::client::FeishuClient) -> bool {
+        if matches!(self.sender_type.as_deref(), Some("bot" | "app"))
+            || !matches!(self.message_type.as_str(), "text" | "post" | "")
+            || self.content.trim().is_empty()
+        {
             return false;
         }
-        if self.chat_type != "p2p" && self.mentions.is_empty() {
-            return false;
+        if self.chat_type == "p2p" {
+            return true;
         }
-        // Only text is actionable: the agent cannot see images or files, and
-        // the CLI's pre-rendered content for those is a placeholder.
-        matches!(self.message_type.as_str(), "text" | "post" | "")
-            && !self.content.trim().is_empty()
+        let Some(target) = self.sole_mention() else {
+            return false;
+        };
+        match client.bot_open_id().await {
+            Ok(id) => id == target,
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring group message without verified bot identity");
+                false
+            }
+        }
+    }
+
+    /// Strip only the verified mention placeholder, never the first word of a DM.
+    pub fn prompt(&self) -> String {
+        if self.chat_type != "p2p" {
+            if let Some(key) = self
+                .mentions
+                .first()
+                .and_then(|m| m["key"].as_str())
+                .filter(|key| key.starts_with("@_user_"))
+            {
+                return self.content.replacen(key, "", 1).trim().to_owned();
+            }
+        }
+        self.content.clone()
     }
 }
 
@@ -176,12 +224,11 @@ pub fn parse_cli_event(line: &str) -> Option<BotEvent> {
     // nests them under `message` with the sender beside it.
     let message = root.get("message").unwrap_or(root);
 
-    let message_id = json_str(message, "message_id")
-        .or_else(|| json_str(message, "id"))?;
+    let message_id = json_str(message, "message_id").or_else(|| json_str(message, "id"))?;
     let chat_id = json_str(message, "chat_id")?;
     let message_type = json_str(message, "message_type").unwrap_or_default();
     let content = normalize_content(&json_str(message, "content").unwrap_or_default());
-    let chat_type = json_str(message, "chat_type").unwrap_or_else(|| "p2p".to_string());
+    let chat_type = json_str(message, "chat_type")?;
     let sender_type = root
         .get("sender")
         .and_then(|s| s.get("sender_type"))
@@ -234,34 +281,42 @@ mod tests {
     #[test]
     fn test_extract_text() {
         let content = r#"{"text":"hello"}"#;
-        assert_eq!(extract_text_from_content(content), Some("hello".to_string()));
+        assert_eq!(
+            extract_text_from_content(content),
+            Some("hello".to_string())
+        );
     }
 
     #[test]
-    fn test_extract_text_with_mention() {
+    fn test_extract_text_preserves_mention_until_verified() {
         let content = r#"{"text":"@_user_1 hello world"}"#;
-        assert_eq!(extract_text_from_content(content), Some("hello world".to_string()));
+        assert_eq!(
+            extract_text_from_content(content),
+            Some("@_user_1 hello world".to_string())
+        );
     }
 
-    #[test]
-    fn test_parse_cli_event_flattened() {
+    #[tokio::test]
+    async fn test_parse_cli_event_flattened() {
+        let client = crate::client::FeishuClient::new(String::new(), String::new());
         let line = r#"{"type":"im.message.receive_v1","message_id":"om_1","chat_id":"oc_1","chat_type":"p2p","message_type":"text","content":"你好","sender_type":"user"}"#;
         let ev = parse_cli_event(line).expect("event");
         assert_eq!(ev.message_id, "om_1");
         assert_eq!(ev.chat_id, "oc_1");
         assert_eq!(ev.content, "你好");
         assert_eq!(ev.chat_type, "p2p");
-        assert!(ev.should_answer());
+        assert!(ev.should_answer(&client).await);
     }
 
-    #[test]
-    fn test_parse_cli_event_raw_v2() {
+    #[tokio::test]
+    async fn test_parse_cli_event_raw_v2() {
+        let client = crate::client::FeishuClient::new(String::new(), String::new());
         let line = r#"{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},"event":{"sender":{"sender_type":"user"},"message":{"message_id":"om_2","chat_id":"oc_2","chat_type":"group","message_type":"text","content":"{\"text\":\"hi\"}"}}}"#;
         let ev = parse_cli_event(line).expect("event");
         assert_eq!(ev.content, "hi");
         assert_eq!(ev.sender_type.as_deref(), Some("user"));
         // Group message without a mention is ignored.
-        assert!(!ev.should_answer());
+        assert!(!ev.should_answer(&client).await);
     }
 
     #[test]
@@ -270,8 +325,9 @@ mod tests {
         assert!(parse_cli_event("[event] connecting...").is_none());
     }
 
-    #[test]
-    fn test_should_answer_ignores_bot_and_non_text() {
+    #[tokio::test]
+    async fn test_should_answer_ignores_bot_and_non_text() {
+        let client = crate::client::FeishuClient::new(String::new(), String::new());
         let mut ev = BotEvent {
             message_id: "om".into(),
             chat_id: "oc".into(),
@@ -281,14 +337,14 @@ mod tests {
             sender_type: Some("user".into()),
             mentions: vec![],
         };
-        assert!(ev.should_answer());
+        assert!(ev.should_answer(&client).await);
         ev.sender_type = Some("bot".into());
-        assert!(!ev.should_answer());
+        assert!(!ev.should_answer(&client).await);
         ev.sender_type = Some("user".into());
         ev.message_type = "image".into();
-        assert!(!ev.should_answer());
+        assert!(!ev.should_answer(&client).await);
         ev.message_type = "text".into();
         ev.content = "   ".into();
-        assert!(!ev.should_answer());
+        assert!(!ev.should_answer(&client).await);
     }
 }

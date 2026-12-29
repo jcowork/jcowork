@@ -83,8 +83,6 @@ pub async fn feishu_event_handler(
         }
     };
 
-    tracing::info!(app_id = %app_id, open_id = %msg.open_id, text = %msg.text, "Feishu message received");
-
     // Spawn the agent handler in the background so we can return 200 immediately
     let state_clone = state.clone();
     tokio::spawn(async move {
@@ -107,8 +105,12 @@ async fn handle_feishu_message(
         .ok_or_else(|| anyhow::anyhow!("No jcowork user found for Feishu app_id: {}", app_id))?;
 
     let client = client_for(state, &config.app_id, &config.app_secret);
+    let msg = &msg.message;
+    if !msg.should_answer(&client).await {
+        return Ok(());
+    }
     let mut history: Vec<ChatMessage> = Vec::new();
-    let response = feishu_turn(state, &config.user_id, &msg.text, &mut history).await?;
+    let response = feishu_turn(state, &config.user_id, &msg.prompt(), &mut history).await?;
     client.reply_message(&msg.message_id, &response).await?;
 
     Ok(())
@@ -327,5 +329,60 @@ impl AgentOutputSink for FeishuSink {
 
     fn on_status<'a>(&'a mut self, _message: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::{get, post}};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn group_requires_only_this_bot_on_both_transports() -> anyhow::Result<()> {
+        let app = Router::new()
+            .route("/open-apis/auth/v3/tenant_access_token/internal", post(|| async {
+                Json(json!({"tenant_access_token":"mock","expire":7200}))
+            }))
+            .route("/open-apis/bot/v3/info", get(|| async {
+                Json(json!({"code":0,"bot":{"open_id":"ou_bot"}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = FeishuClient::with_base_url("mock".into(), "mock".into(), url.clone());
+        let bot = json!({"key":"@_user_1","id":{"open_id":"ou_bot"}});
+        let other = json!({"id":{"open_id":"ou_other"},"name":"Jcowork"});
+        let all = json!({"key":"@_all","id":{"open_id":"all"}});
+        for (text, mentions, expected) in [
+            ("通知", json!([]), false),
+            ("@所有人 通知", json!([all]), false),
+            ("@Jcowork 通知", json!([other]), false),
+            ("@_user_1 通知", json!([bot]), true),
+            ("@_user_1 通知", json!([bot, other]), false),
+            ("@_all @_user_1 通知", json!([bot, all]), false),
+            ("@_all @_user_1 通知", json!([bot]), false),
+            ("@所有人 @_user_1 通知", json!([bot]), false),
+        ] {
+            let raw = json!({"event":{
+                "sender":{"sender_id":{"open_id":"ou_sender"},"sender_type":"user"},
+                "message":{"chat_id":"oc_g","chat_type":"group","message_type":"text",
+                    "message_id":"om_1","mentions":mentions,"content":json!({"text":text}).to_string()}
+            }});
+            let cli = event::parse_cli_event(&raw.to_string()).unwrap();
+            let webhook = serde_json::from_value::<event::FeishuEvent>(raw)?.parse_message().unwrap();
+            for msg in [cli, webhook.message] {
+                assert_eq!(msg.should_answer(&client).await, expected, "{msg:?}");
+                if expected {
+                    assert_eq!(msg.prompt(), "通知");
+                }
+            }
+        }
+        server.abort();
+        let flat = event::parse_cli_event(r#"{"message_id":"m","chat_id":"c","chat_type":"group","content":"hi","mentions":[{"open_id":"ou_bot"}]}"#).unwrap();
+        assert!(flat.should_answer(&client).await);
+        let unknown = FeishuClient::with_base_url("other".into(), "mock".into(), url);
+        assert!(!flat.should_answer(&unknown).await);
+        Ok(())
     }
 }

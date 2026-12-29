@@ -416,10 +416,10 @@ async fn run_bot(
                                             seen.remove(&old);
                                         }
                                     }
-                                    if ev.should_answer() {
+                                    if ev.should_answer(&client).await {
                                         let history = histories.entry(ev.chat_id.clone()).or_default();
                                         let outcome = crate::feishu::feishu_turn(
-                                            &state, &user_id, &ev.content, history,
+                                            &state, &user_id, &ev.prompt(), history,
                                         ).await;
                                         let reply = match outcome {
                                             Ok(reply) => reply,
