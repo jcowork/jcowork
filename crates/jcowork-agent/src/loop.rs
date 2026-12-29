@@ -992,7 +992,16 @@ pub async fn build_skill_prompt(
     skill_manager: &SkillManager,
     user_id: &str,
 ) -> (String, HashSet<String>) {
-    let enabled_ids: HashSet<String> = match memory_manager.recall_all(user_id).await {
+    build_skill_prompt_excluding(memory_manager, skill_manager, user_id, &[]).await
+}
+
+pub async fn build_skill_prompt_excluding(
+    memory_manager: &MemoryManager,
+    skill_manager: &SkillManager,
+    user_id: &str,
+    excluded: &[&str],
+) -> (String, HashSet<String>) {
+    let mut enabled_ids: HashSet<String> = match memory_manager.recall_all(user_id).await {
         Ok(entries) => entries
             .into_iter()
             .filter(|e| e.category == "skill_enabled")
@@ -1001,6 +1010,7 @@ pub async fn build_skill_prompt(
         Err(_) => return (String::new(), HashSet::new()),
     };
 
+    enabled_ids.retain(|id| !excluded.contains(&id.as_str()));
     if enabled_ids.is_empty() {
         return (String::new(), enabled_ids);
     }

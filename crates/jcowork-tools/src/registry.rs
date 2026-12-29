@@ -29,6 +29,16 @@ impl ToolRegistry {
         }
     }
 
+    /// Snapshot the visible tools for one turn without mutating other sessions.
+    pub fn with_tool(&self, tool: Arc<dyn Tool>) -> Self {
+        let mut tools = self.tools.clone();
+        for (name, dynamic) in self.dynamic.read().unwrap().iter() {
+            tools.entry(name.clone()).or_insert_with(|| dynamic.clone());
+        }
+        tools.insert(tool.name().to_owned(), tool);
+        Self { tools, dynamic: RwLock::new(HashMap::new()) }
+    }
+
     /// Register a tool.
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();

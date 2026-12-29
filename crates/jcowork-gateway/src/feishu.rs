@@ -6,6 +6,8 @@
 //! the long connection behave identically (same skills, same tools, same
 //! model choice).
 
+mod format;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -177,11 +179,17 @@ pub(crate) async fn feishu_turn(
     // Load the user's custom agent identity and enabled skills.
     let custom_identity = agent_loop::load_agent_identity(&state.memory_manager, user_id).await;
     let (skill_prompt, enabled_skill_ids) =
-        agent_loop::build_skill_prompt(&state.memory_manager, &state.skill_manager, user_id).await;
-    let system_prompt =
+        agent_loop::build_skill_prompt_excluding(
+            &state.memory_manager,
+            &state.skill_manager,
+            user_id,
+            &["builtin:gen_ui", "builtin:flow_canvas"],
+        ).await;
+    let mut system_prompt =
         agent_loop::build_system_prompt_with_identity(custom_identity.as_deref(), &skill_prompt);
 
     let mut turn_history: Vec<ChatMessage> = Vec::with_capacity(history.len() + 3);
+    system_prompt.push_str("\n当前通过飞书文本消息回复。只用纯文本、自然换行、数字编号和完整网址。表格改为分行说明，选项改为编号供文字回复。不要输出 Markdown、HTML、交互界面、a2ui 或卡片协议。");
     turn_history.push(system_message(system_prompt));
     turn_history.extend(history.iter().cloned());
     turn_history.push(user_message(text.to_string()));
@@ -237,6 +245,7 @@ pub(crate) async fn feishu_turn(
         "抱歉，我暂时无法回复。".to_string()
     };
 
+    let response = format::plain_text(&response);
     // Keep conversational context for the next Feishu message.
     history.push(user_message(text.to_string()));
     history.push(ChatMessage {
@@ -311,7 +320,8 @@ impl AgentOutputSink for FeishuSink {
     }
 
     fn on_error<'a>(&'a mut self, message: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        self.response = format!("抱歉，处理消息时出错：{}", message);
+        tracing::warn!(error = %message, "Feishu turn failed");
+        self.response = "抱歉，处理消息时出错，请稍后重试。".into();
         Box::pin(async {})
     }
 

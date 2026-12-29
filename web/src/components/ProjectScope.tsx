@@ -84,7 +84,12 @@ export default function ProjectScope({ engineSelector, engineStatus, project, to
         title={projects.find(x => x.id === project)?.name || '选择项目，开启独立对话'} onChange={e => onChange(e.target.value)}>
         <option value="">默认项目</option>
         {project && !projects.some(x => x.id === project) && <option value={project}>当前项目</option>}
-        {projects.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+        {projects.map(x => (
+          <option key={x.id} value={x.id}>
+            {projects.some(other => other.id !== x.id && other.name === x.name)
+              ? x.name + ' · ' + x.id.slice(-6) : x.name}
+          </option>
+        ))}
       </select>
     </div>
     {engineStatus}

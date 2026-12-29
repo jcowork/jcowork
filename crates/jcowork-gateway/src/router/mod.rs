@@ -876,7 +876,7 @@ async fn ws_upgrade(
         .and_then(|s| s.split_once('_'))
         .map(|(id,_)|id.to_owned())
         .or_else(|| params.get("project").cloned());
-    let scope = project.as_ref().map(|id| (state.clone(), id.clone(), conv.clone()));
+    let scope = project.as_ref().map(|id| (id.clone(), conv.clone()));
     let tool_registry = state.tool_registry.clone();
     let conv = match project {
         Some(id) => format!("project:{user_id}:{id}:{conv}"),
@@ -892,7 +892,7 @@ async fn ws_upgrade(
     let llm_router = state.llm_router.clone();
     let daemon = state.daemon.clone();
     ws.on_upgrade(move |socket| {
-        ws::ws_handler(socket, user_id, conv, scope, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir, daemon)
+        ws::ws_handler(socket, user_id, conv, state.clone(), auth_user.username, scope, state.session_manager, llm_router, default_model, tool_registry, cron_scheduler, log_writer, memory_manager, skill_manager, user_store, data_dir, daemon)
     })
 }
 

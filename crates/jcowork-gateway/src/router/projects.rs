@@ -1,5 +1,6 @@
 //! Private project workspaces. Feishu recipients only receive explicitly
 //! dispatched tasks or reports, never access to the owner's document tree.
+mod chat_tasks;
 pub(super) mod notices;
 use super::{knowledge::Feishu, AppState, AuthUser};
 use anyhow::{bail, ensure, Context, Result};
@@ -208,9 +209,12 @@ pub(crate) async fn list(
     Ok(Json(json!(items)))
 }
 pub(super) async fn chat_bases(state:&AppState,user:&str,id:&str)->Result<Vec<String>>{
+    Ok(chat_project(state,user,id).await?.1)
+}
+pub(super) async fn chat_project(state:&AppState,user:&str,id:&str)->Result<(String,Vec<String>)>{
     let p=load(state,user,ident(id)?).await?;
     ensure!(!p.archived,"项目已归档");
-    Ok(p.bases)
+    Ok((p.name,p.bases))
 }
 async fn load(state: &AppState, user: &str, id: &str) -> Result<Project> {
     let raw = state
@@ -544,15 +548,18 @@ pub(crate) async fn change(
     Extension(user): Extension<AuthUser>,
     Json(cmd): Json<Action>,
 ) -> Api {
-    let lock = LOCKS.entry(user.user_id.clone()).or_default().clone();
-    let _guard = lock.lock().await;
+    save(&state, &user.user_id, &user.username, cmd).await
+}
+
+async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
+    let _guard = project_guard(user).await;
     let mut p = if cmd.action == "create" {
         Project {
             id: uid(),
             ..Default::default()
         }
     } else {
-        load(&state, &user.user_id, &cmd.id).await.map_err(fail)?
+        load(state, user, &cmd.id).await.map_err(fail)?
     };
     if p.rev != cmd.rev {
         return Err((
@@ -563,22 +570,27 @@ pub(crate) async fn change(
     if p.archived && cmd.action != "restore" {
         return Err(fail("请先恢复已归档项目"));
     }
+    let deleting = cmd.action == "deleteTask";
     let schedule = matches!(cmd.action.as_str(), "task" | "sync");
     let old = p.tasks.iter().find(|t| t.id == string(&cmd.data, "id")).cloned();
-    let (event, task) = apply(&state, &user.user_id, &mut p, cmd)
+    let (event, task) = apply(state, user, &mut p, cmd)
         .await
         .map_err(fail)?;
     p.validate().map_err(fail)?;
-    let plan = if schedule {
+    let plan = if deleting {
+        Some(jcowork_storage::user_store::notices::NoticePlan {
+            task: task.clone(), replace_assignment: true, replace_reminder: true, jobs: vec![],
+        })
+    } else if schedule {
         let t = p.tasks.iter().find(|t| t.id == task).ok_or_else(|| fail("任务不存在"))?;
-        Some(notices::plan(&user.user_id, &p, old.as_ref(), t, chrono::Utc::now().timestamp()).map_err(fail)?)
+        Some(notices::plan(user, &p, old.as_ref(), t, chrono::Utc::now().timestamp()).map_err(fail)?)
     } else { None };
     p.rev += 1;
-    p.history.push(json!({"at":chrono::Utc::now().timestamp_millis(),"text":event,"task":task,"actor":user.username}));
+    p.history.push(json!({"at":chrono::Utc::now().timestamp_millis(),"text":event,"task":task,"actor":actor}));
     let raw = serde_json::to_string(&p).map_err(fail)?;
     let ok = state
         .user_store
-        .project_write(&user.user_id, &p.id, p.rev, &p.summary().to_string(), &raw, plan.as_ref())
+        .project_write(user, &p.id, p.rev, &p.summary().to_string(), &raw, plan.as_ref())
         .await
         .map_err(fail)?;
     if !ok {
@@ -589,7 +601,7 @@ pub(crate) async fn change(
     }
     let mut response=json!(p);
     if let Some(job)=plan.as_ref().and_then(|plan|plan.jobs.iter().find(|j|j.kind=="assignment")) {
-        response["notification"]=match notices::deliver(&state,job).await {
+        response["notification"]=match notices::deliver(state,job).await {
             Ok(true)=>json!("sent"),
             Ok(false)=>json!("pending"),
             Err(e)=>{
@@ -707,6 +719,12 @@ async fn apply(
             } else {
                 format!("解除知识库关联 {name}")
             }
+        }
+        "deleteTask" => {
+            let i = p.tasks.iter().position(|t| t.id == key).context("任务不存在")?;
+            ensure!(p.tasks[i].remote.is_empty(), "任务已委派到飞书，不能直接删除");
+            ensure!(!p.tasks.iter().any(|t| t.depends.contains(&key)), "请先解除其他任务对此任务的依赖");
+            format!("删除任务「{}」", p.tasks.remove(i).title)
         }
         "task" => {
             let mut t: Task = serde_json::from_value(d.clone())?;

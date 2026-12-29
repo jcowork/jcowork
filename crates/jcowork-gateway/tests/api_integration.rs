@@ -5837,3 +5837,192 @@ async fn delete_knowledge_base_is_scoped() {
         .is_success());
     assert!(!root.join("知识库/A_2").exists());
 }
+#[tokio::test]
+async fn project_chat_tasks_use_the_board_and_exact_user_scope() {
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let mut ids = vec![];
+    for name in ["星河", "星河二期", "同名", "同名"] {
+        let project = json_body(
+            app.make_request(
+                "POST",
+                "/api/projects",
+                Some(json!({"action":"create","data":{"name":name}})),
+            )
+            .await,
+        )
+        .await;
+        ids.push(project["id"].as_str().unwrap().to_owned());
+    }
+    let ctx = jcowork_tools::base::ToolContext {
+        user_id: user,
+        workspace_root: String::new(),
+        source_root: None,
+        mentioned_public_users: vec![],
+        model: None,
+    };
+    let board =
+        |scope: Option<&str>, text: &str| app.state.project_task_tool("tester", scope, text, &[]);
+    let create = json!({"action":"create","project":"星河二期",
+        "changes":{"title":"准备验收","priority":"P1","due":"2030-01-01"}})
+    .to_string();
+    let text = "给星河二期项目添加代办项准备验收，P1，2030年1月1日截止";
+    assert!(board(Some(&ids[0]), text)
+        .execute(&create, &ctx)
+        .await
+        .is_err());
+    for ambiguous in ["星河和星河二期", "另一个项目", "同名项目", ""] {
+        assert!(board(None, ambiguous)
+            .execute(r#"{"action":"create","changes":{"title":"错项"}}"#, &ctx)
+            .await
+            .is_err());
+    }
+    assert!(board(None, text)
+        .execute(&create.replace("星河二期", "星河"), &ctx)
+        .await
+        .is_err());
+    let (prompt, _) = app.state.project_turn(&ctx.user_id, &ids[2], "test").await.unwrap();
+    assert!(prompt.contains("当前对话已选中项目 \"同名\""));
+    board(Some(&ids[2]), "添加待办准备验收")
+        .execute(r#"{"action":"create","changes":{"title":"准备验收"}}"#, &ctx).await.unwrap();
+    let previous = [jcowork_llm::provider::ChatMessage { role:"user".into(), content:"星河二期项目修改任务".into(), tool_calls:None,tool_call_id:None,reasoning_content:None,images:None }];
+    app.state.project_task_tool("tester", Some(&ids[2]), "准备验收进度改成30%", &previous)
+        .execute(r#"{"action":"update","target":"准备验收","changes":{"progress":30}}"#, &ctx).await.unwrap();
+    let scoped = board(Some(&ids[2]), "查看本项目待办")
+        .execute(r#"{"action":"list","project":"本项目"}"#, &ctx).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&scoped).unwrap()["tasks"][0]["progress"], 30);
+    board(Some(&ids[2]), "删除准备验收")
+        .execute(r#"{"action":"delete","target":"准备验收"}"#, &ctx).await.unwrap();
+    let registry = app.state.tool_registry.with_tool(board(None, text));
+    assert!(!app.state.tool_registry.has("project_tasks"));
+    assert!(registry
+        .dispatch("project_tasks", &create, &ctx)
+        .await
+        .unwrap()
+        .contains("准备验收"));
+    assert!(registry
+        .dispatch("project_tasks", &create, &ctx)
+        .await
+        .is_err());
+    let list = r#"{"action":"list"}"#;
+    let update =
+        json!({"action":"update","target":"准备验收","changes":{"progress":50}}).to_string();
+    board(Some(&ids[1]), "准备验收进度改成50%")
+        .execute(&update, &ctx)
+        .await
+        .unwrap();
+    let read = |i: usize| format!("/api/projects/{}", ids[i]);
+    let p = json_body(app.make_request("GET", &read(1), None).await).await;
+    assert_eq!(p["rev"], 3);
+    assert_eq!(p["tasks"][0]["status"], "doing");
+    assert_eq!(p["tasks"][0]["progress"], 50);
+    assert_eq!(p["tasks"][0]["priority"], "P1");
+    assert_eq!(p["tasks"][0]["due"], "2030-01-01");
+    assert_eq!(p["history"][2]["actor"], "tester");
+    let delete = r#"{"action":"delete","target":"准备验收"}"#;
+    for text in [
+        "星河二期不要删除准备验收",
+        "星河二期删除其他任务",
+        "星河二期查看准备验收",
+        "星河二期如何删除准备验收",
+        "星河二期删除准备验收资料",
+        "星河二期删除「准备验收资料」",
+        "从「星河三期」删除准备验收",
+    ] {
+        assert!(board(None, text).execute(delete, &ctx).await.is_err());
+    }
+    let mut other = ctx.clone();
+    other.user_id = "different".into();
+    assert!(board(Some(&ids[1]), "查看任务")
+        .execute(list, &other)
+        .await
+        .is_err());
+    board(None, "从星河二期删除准备验收")
+        .execute(delete, &ctx)
+        .await
+        .unwrap();
+    let p = json_body(app.make_request("GET", &read(1), None).await).await;
+    assert_eq!(p["tasks"], json!([]));
+    assert_eq!(p["rev"], 4);
+    assert_eq!(
+        json_body(app.make_request("GET", &read(0), None).await).await["rev"],
+        1
+    );
+}
+#[tokio::test]
+async fn project_chat_followup_and_confirmation() {
+    let mut app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    app.token = Some(token);
+    let ctx = jcowork_tools::base::ToolContext {
+        user_id: user,
+        workspace_root: String::new(),
+        source_root: None,
+        mentioned_public_users: vec![],
+        model: None,
+    };
+    let project = json_body(
+        app.make_request(
+            "POST",
+            "/api/projects",
+            Some(json!({"action":"create","data":{"name":"初中学习"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = &project["id"];
+    let member = json!({"id":id,"rev":1,"action":"member","data":{"id":"ou_test","name":"江博"}});
+    assert!(app
+        .make_request("POST", "/api/projects", Some(member))
+        .await
+        .status()
+        .is_success());
+    let first = "在初中学习项目里添加代办项，整理英语提升计划，P0";
+    let follow = "负责人为江博，截止日期为本周六";
+    let tool = |text: &str, history: &[jcowork_llm::provider::ChatMessage]| {
+        app.state.project_task_tool("tester", None, text, history)
+    };
+    let create = r#"{"action":"create","project":"初中学习","changes":{"title":"整理英语提升计划","priority":"P0"}}"#;
+    let saved = tool(first, &[]).execute(create, &ctx).await.unwrap();
+    let update = r#"{"action":"update","project":"初中学习","target":"整理英语提升计划","changes":{"owner":"江博","due":"2027-01-02"}}"#;
+    let mut history:Vec<jcowork_llm::provider::ChatMessage>=serde_json::from_value(json!([
+        {"role":"user","content":first},
+        {"role":"assistant","content":"","tool_calls":[{"id":"t","type":"function","function":{"name":"project_tasks","arguments":create}}]},
+        {"role":"tool","content":saved,"tool_call_id":"t"},
+        {"role":"assistant","content":"已添加"}
+    ])).unwrap();
+    assert!(tool(follow, &[]).execute(update, &ctx).await.is_err());
+    assert!(tool("是的", &history).execute(update, &ctx).await.is_err());
+    assert!(tool(follow, &history)
+        .execute(&update.replace("整理英语提升计划", "另一条任务"), &ctx)
+        .await
+        .is_err());
+    let result = tool(follow, &history).execute(update, &ctx).await.unwrap();
+    assert!(result.contains("ou_test") && result.contains("2027-01-02"));
+    history=serde_json::from_value(json!([
+        {"role":"user","content":first},{"role":"assistant","content":"已添加"},
+        {"role":"user","content":follow},{"role":"assistant","content":"请确认，是修改初中学习项目里的整理英语提升计划吗？"}
+    ])).unwrap();
+    tool("是的", &history).execute(update, &ctx).await.unwrap();
+    assert!(tool("是的", &history)
+        .execute(r#"{"action":"delete","target":"整理英语提升计划"}"#, &ctx)
+        .await
+        .is_err());
+    history
+        .push(serde_json::from_value(json!({"role":"user","content":"北京今天的天气"})).unwrap());
+    assert!(tool(follow, &history).execute(update, &ctx).await.is_err());
+    let board = json_body(
+        app.make_request(
+            "GET",
+            &format!("/api/projects/{}", id.as_str().unwrap()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(board["rev"], 5);
+    assert_eq!(board["tasks"][0]["owner"], "ou_test");
+    assert_eq!(board["tasks"][0]["priority"], "P0");
+    assert_eq!(board["tasks"][0]["due"], "2027-01-02");
+}

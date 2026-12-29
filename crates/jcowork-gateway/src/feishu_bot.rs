@@ -430,7 +430,7 @@ async fn run_bot(
                                                     error = %e,
                                                     "Feishu bot turn failed"
                                                 );
-                                                format!("抱歉，处理这条消息时出错：{}", e)
+                                                "抱歉，处理这条消息时出错，请稍后重试。".to_string()
                                             }
                                         };
                                         if let Err(e) = client.reply_message(&ev.message_id, &reply).await {

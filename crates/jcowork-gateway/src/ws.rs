@@ -297,7 +297,9 @@ pub async fn ws_handler(
     ws: WebSocket,
     user_id: String,
     conv: String,
-    project: Option<(crate::router::AppState, String, String)>,
+    state: crate::router::AppState,
+    username: String,
+    project: Option<(String, String)>,
     session_manager: Arc<SessionManager>,
     llm_router: Arc<RwLock<LlmRouter>>,
     default_model: String,
@@ -708,7 +710,7 @@ pub async fn ws_handler(
                         )).await;
 
                         // Use the exact same registry for model schemas and dispatch.
-                        let (turn_prompt, turn_registry) = if let Some((state, id, client_conv)) = &project {
+                        let (mut turn_prompt, registry) = if let Some((id, client_conv)) = &project {
                             match state.project_turn(&user_id, id, client_conv).await {
                                 Ok(turn) => turn,
                                 Err(e) => {
@@ -721,6 +723,12 @@ pub async fn ws_handler(
                         } else {
                             (system_prompt.clone(), tool_registry.clone())
                         };
+                        // Never register a turn's user message or project scope on the shared registry.
+                        let task_tool = state.project_task_tool(
+                            &username, project.as_ref().map(|(id, _)| id.as_str()), &user_content, &history,
+                        );
+                        let turn_registry = Arc::new(registry.with_tool(task_tool));
+                        turn_prompt.push_str("\n左侧项目的任务、待办项（代办项）增删改查必须使用 project_tasks，不要替换成提醒、文档或飞书任务。仅执行用户明确要求的操作。未指定项目时优先使用对话选中的项目；未选中时按用户明确点名的项目操作，不得猜测或缩写。连续补充负责人、截止日期、进度等时沿用同一会话刚确定的项目和任务，用 update 仅补充新字段。用户回复“是的”等确认时执行刚才待确认的修改，不要要求重复项目名和任务名。切换话题或目标有歧义时先询问；删除必须在本条明确点名。先查任务核对原名和负责人，修改只传要变更的字段。只有工具返回成功才能说已保存，回复中写明项目名和任务标题。");
                         // Reset system prompt (in case previous message had docs appended)
                         if !history.is_empty() {
                             history[0].content = turn_prompt;

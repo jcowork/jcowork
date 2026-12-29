@@ -61,11 +61,17 @@ impl FeishuClient {
     }
 
     pub fn with_base_url(app_id: String, app_secret: String, base_url: String) -> Self {
+        // Local mock servers must not go through the macOS system proxy.
+        let http = if base_url.starts_with("http://127.0.0.1:") {
+            reqwest::Client::builder().no_proxy().build().expect("local HTTP client")
+        } else {
+            reqwest::Client::new()
+        };
         Self {
             app_id,
             app_secret,
             base_url,
-            http: reqwest::Client::new(),
+            http,
             token_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -196,12 +202,14 @@ impl FeishuClient {
 
         let status = resp.status();
         let body = resp.text().await?;
-        debug!(%status, %body, "Feishu reply response");
+        debug!(%status, "Feishu reply response");
 
         if !status.is_success() {
             tracing::warn!(%status, %body, "Feishu reply failed");
             anyhow::bail!("Feishu reply failed ({}): {}", status, body);
         }
+        let result: MessageResponse = serde_json::from_str(&body)?;
+        anyhow::ensure!(result.code == 0, "Feishu reply rejected ({}): {}", result.code, result.msg.unwrap_or_default());
 
         Ok(())
     }
