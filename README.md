@@ -144,6 +144,12 @@ A native desktop application is available for macOS, Windows, and Linux (Ubuntu)
 
 **Build from source:**
 
+**One-command macOS rebuild**
+
+With Node.js 24+, npm, Rust and Tauri CLI 2 installed, run `./scripts/rebuild-mac.sh` from the repository root. Save drafts and let active tasks finish first. The script tests and builds the frontend, builds and signs the app locally, quits the running instance, installs to `/Applications/Jcowork.app` and restarts it.
+
+It checks the health endpoint and frontend assets, attempts to restore the previous app on failure and retains no backup on success. Run `./scripts/rebuild-mac.sh --build-only` to build and verify without installing.
+
 **Ubuntu / Linux system dependencies** (required before building):
 
 ```bash
