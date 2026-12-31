@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useT } from '../i18n';
+import FeedBody from './FeedBody';
 import { ResultMarkdown } from './Schedule';
 import { buildDocUrl, openStandaloneDoc } from '../utils/docUrl';
 
@@ -94,14 +95,28 @@ const itemTime = (item: FeedItem): number => {
 const itemRawTime = (item: FeedItem): string =>
   item.type === 'task' ? item.executed_at : item.type === 'document' ? item.indexed_at : item.created_at;
 
-/** Collapse markdown noise into a one-paragraph plain-text summary. */
-const plainSummary = (s: string): string =>
-  s
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/[#*_`>|]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+function isMarkdown(item: FeedDocItem) {
+  return /\.(md|markdown|mdown|mkd)$/i.test(item.filename) || /^(?:text\/)?(?:x-)?markdown(?:;|$)/i.test(item.content_type);
+}
+
+function originalFormat(item: FeedDocItem) {
+  if (/\.pdf$/i.test(item.filename) || /^(application\/)?pdf(?:;|$)/i.test(item.content_type)) return 'pdf';
+  if (/\.html?$/i.test(item.filename) || /^(text\/)?html(?:;|$)/i.test(item.content_type)) return 'html';
+}
+
+function originalUrl({ item, source }: FeedEntry) {
+  if (item.type !== 'document' || !originalFormat(item)) return;
+  const prefix = source.isLocal ? '/api/workspace' : `/api/public-users/${source.userId}/documents`;
+  return `${prefix}/download?path=${encodeURIComponent(item.file_path)}`;
+}
+
+function bodyUrl({ item, source }: FeedEntry) {
+  if (item.type === 'rsi') return `/api/rsi/reports/${item.id}`;
+  const prefix = source.isLocal ? '/api' : `/api/public-users/${source.userId}`;
+  if (item.type === 'task') return `${prefix}/feed/results/${item.id}`;
+  const path = source.isLocal ? 'workspace/index' : 'documents';
+  return `${prefix}/${path}/content?path=${encodeURIComponent(item.file_path)}`;
+}
 
 const avatarHue = (name: string): number => {
   let h = 0;
@@ -361,12 +376,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
       // Local accounts read their own result; public sources use the
       // signed-out endpoint (which re-checks that the owner is public).
       // RSI reports only ever come from local sources (own feed).
-      const resultUrl = entry.item.type === 'rsi'
-        ? `/api/rsi/reports/${entry.item.id}`
-        : entry.source.isLocal
-          ? `/api/feed/results/${entry.item.id}`
-          : `/api/public-users/${entry.source.userId}/feed/results/${entry.item.id}`;
-      fetch(resultUrl, {
+      fetch(bodyUrl(entry), {
         headers: entry.source.token ? { Authorization: `Bearer ${entry.source.token}` } : undefined,
       })
         .then(async (res) => {
@@ -384,7 +394,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
         .finally(() => setTaskDetailLoading(false));
     } else {
       void loadDocSummary(entry);
-      void loadDocPage(entry, 0);
+      if (!originalFormat(entry.item)) void loadDocPage(entry, 0);
     }
   };
 
@@ -393,9 +403,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
     if (entry.item.type !== 'document') return;
     setDocLoading(true);
     setDocError('');
-    const url = entry.source.isLocal
-      ? `/api/workspace/index/content?path=${encodeURIComponent(entry.item.file_path)}&offset=${offset}&limit=${DOC_PAGE}`
-      : `/api/public-users/${entry.source.userId}/documents/content?path=${encodeURIComponent(entry.item.file_path)}&offset=${offset}&limit=${DOC_PAGE}`;
+    const url = `${bodyUrl(entry)}&offset=${offset}&limit=${DOC_PAGE}`;
     try {
       const res = await fetch(url, {
         headers: entry.source.token ? { Authorization: `Bearer ${entry.source.token}` } : undefined,
@@ -413,12 +421,9 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
 
   const detailIsMd = (): boolean => {
     if (!detail || detail.item.type !== 'document') return false;
-    return /\.(md|markdown)$/i.test(detail.item.filename);
+    return isMarkdown(detail.item);
   };
-  const detailIsHtml = (): boolean => {
-    if (!detail || detail.item.type !== 'document') return false;
-    return /\.(html?|htm)$/i.test(detail.item.filename);
-  };
+  const detailFormat = detail?.item.type === 'document' ? originalFormat(detail.item) : undefined;
 
   // ── Standalone / share link for a document detail ──
   const docStandaloneUrl = (): string => {
@@ -467,17 +472,16 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
       : isRsi
         ? `${t('feedRsi')} · ${item.role === 'admin' ? 'Admin' : 'User'}`
         : item.filename;
-    const summary = plainSummary(item.summary || (isTask ? item.excerpt : item.type === 'document' ? item.snippet : ''));
+    const format = item.type === 'document'
+      ? originalFormat(item) ?? (isMarkdown(item) ? 'markdown' : 'text') : 'markdown';
     return (
       <div
-        key={`${source.key}:${item.type === 'document' ? item.file_path : item.id}:${idx}`}
+        key={`${source.key}:${item.type}:${item.type === 'document' ? item.file_path : item.id}:${time}:${idx}`}
         className="feed-card"
-        onClick={() => openDetail(entry)}
         style={{
           padding: '10px 14px',
           borderBottom: '1px solid rgba(120,140,180,0.12)',
           background: 'rgba(13,20,36,0.55)',
-          cursor: 'pointer',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
@@ -506,10 +510,10 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
         <div style={{ display: 'flex', gap: 8 }}>
           <span style={{ fontSize: 16, flexShrink: 0, lineHeight: '20px' }}>{isTask ? '📋' : isRsi ? '🧬' : '📄'}</span>
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="clamp-1" style={{ fontSize: 14, fontWeight: 600, color: '#dce7ff', lineHeight: 1.4 }}>{title}</div>
-            {summary && (
-              <div className="clamp-2" style={{ fontSize: 13, color: '#8fa3c8', lineHeight: 1.5, marginTop: 2 }}>{summary}</div>
-            )}
+            <button className="feed-title" onClick={() => openDetail(entry)}>{title}</button>
+            <FeedBody original={originalUrl(entry)} url={bodyUrl(entry)} token={source.token} format={format}
+              document={item.type === 'document'}
+              fallback={(isTask ? item.excerpt : item.type === 'document' ? item.snippet : '') || item.summary || ''} />
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, fontSize: 11, color: '#6b7a99' }}>
               <span style={{ padding: '0 6px', borderRadius: 4, background: 'rgba(79,140,255,0.12)', color: '#8ab4f8', fontWeight: 600 }}>
                 {isTask ? t('feedTask') : isRsi ? t('feedRsi') : t('feedDocument')}
@@ -533,7 +537,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
       style={{
         marginBottom: 12, padding: '10px 12px', flexShrink: 0,
         background: 'rgba(31,111,235,0.10)', border: '1px solid rgba(31,111,235,0.35)', borderRadius: 8,
-        maxHeight: detailIsHtml() ? 220 : undefined, overflowY: 'auto',
+        maxHeight: detailFormat ? 220 : undefined, overflowY: 'auto',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
@@ -730,12 +734,12 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
           <div
             style={{
               flex: 1, minHeight: 0,
-              overflowY: detailIsHtml() ? 'hidden' : 'auto',
+              overflowY: 'auto',
               WebkitOverflowScrolling: 'touch',
               display: 'flex', flexDirection: 'column',
             }}
             onScroll={(e) => {
-              if (detail.item.type !== 'document' || detailIsHtml()) return;
+              if (detail.item.type !== 'document' || detailFormat) return;
               const el = e.currentTarget;
               if (docNextOffset !== null && el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
                 loadDocPage(detail, docNextOffset);
@@ -758,21 +762,15 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
                 </div>
               )
             ) : (
-              <div style={detailIsHtml()
-                ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '8px 8px 0' }
-                : { padding: '16px 16px 32px' }}>
+              <div style={{ padding: '16px 16px 32px' }}>
                 {docSummaryPanel}
-                {docLoading && docContent === '' ? (
+                {detailFormat ? (
+                  <FeedBody detail original={originalUrl(detail)} url={bodyUrl(detail)} token={detail.source.token}
+                    format={detailFormat} document fallback={detail.item.snippet} />
+                ) : docLoading && docContent === '' ? (
                   <div style={{ color: '#7d8db0', padding: 40, textAlign: 'center', fontSize: 13 }}>{t('loading')}</div>
                 ) : docError ? (
                   <div style={{ color: '#e57373', padding: 40, textAlign: 'center', fontSize: 13 }}>{docError}</div>
-                ) : detailIsHtml() ? (
-                  <iframe
-                    srcDoc={docContent}
-                    title="HTML Preview"
-                    sandbox="allow-scripts allow-same-origin"
-                    style={{ flex: 1, width: '100%', height: '100%', minHeight: 0, border: 'none', borderRadius: 8, background: '#fff' }}
-                  />
                 ) : detailIsMd() ? (
                   <ResultMarkdown content={docContent} />
                 ) : (
@@ -780,7 +778,7 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
                     {docContent}
                   </pre>
                 )}
-                {docNextOffset !== null && (
+                {!detailFormat && docNextOffset !== null && (
                   <div style={{ textAlign: 'center', padding: '12px 0', flexShrink: 0 }}>
                     <button
                       onClick={() => detail && loadDocPage(detail, docNextOffset)}

@@ -1,9 +1,18 @@
+import { cpSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'pdfjs-resources',
+    writeBundle({ dir }) {
+      for (const name of ['cmaps', 'standard_fonts', 'wasm']) {
+        cpSync(resolve('node_modules/pdfjs-dist', name), resolve(dir ?? 'dist', 'pdfjs', name), { recursive: true })
+      }
+    },
+  }],
   server: {
     host: '0.0.0.0',
     allowedHosts: ['home.top.jx.cn'],

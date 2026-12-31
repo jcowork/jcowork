@@ -1151,3 +1151,53 @@ html.qp-window .qp-panel {
   white-space: normal !important;
   overflow: visible !important;
 }
+
+.feed-title, .feed-toggle {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.feed-title {
+  text-align: left;
+  color: #dce7ff;
+  font-weight: 600;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.feed-body {
+  margin: 6px 0;
+  color: #b3c3de;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.feed-body img { max-width: 100%; }
+.feed-text { white-space: pre-wrap; line-height: 1.65; }
+.feed-preview { overflow: clip; }
+.feed-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 36px;
+  color: #8ab4f8;
+  font-size: 13px;
+}
+.feed-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.feed-title:hover, .feed-toggle:hover { color: #bad7ff; }
+.feed-body .markdown-body { display: flow-root; }
+.feed-body .markdown-body p { white-space: pre-wrap; }
+.feed-body .markdown-body > div > :first-child { margin-top: 0 !important; }
+.feed-body .markdown-body table { margin: 0; }
+.feed-body .markdown-body pre code { padding: 0 !important; }
+.feed-html, .feed-pdf-page {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: white;
+  border-radius: 6px;
+}
+.feed-pdf-page { aspect-ratio: 1 / 1.414; }
+.feed-pdf-page + .feed-pdf-page { margin-top: 10px; }
