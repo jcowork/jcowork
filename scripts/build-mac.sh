@@ -22,7 +22,7 @@ cargo tauri --version
 echo "1/4 测试并构建前端"
 (
   cd web
-  [[ -x node_modules/.bin/vite ]] || npm ci
+  npm ci
   node --test tests/*.test.mjs
   npm run build
 )
