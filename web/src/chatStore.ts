@@ -15,6 +15,7 @@ export interface Message {
 export interface Conversation {
   id: string;
   title: string;
+  generatedTitle?: boolean;
   messages: Message[];
   createdAt: number;
   lastInputAt: number;
@@ -29,12 +30,36 @@ export function newConversationId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
-// Title = first user query, truncated
+// A local title is available immediately, including offline and for old chats.
+function topic(message: string) {
+  return message.slice(0, 512).replace(/https?:\/\/\S+/gi, '')
+    .replace(/^[\s#>*-]+/, '').replace(/\s+/g, ' ').trim()
+    .replace(/^(?:(?:你好|您好|麻烦|能否|能不能|可以|请问|请|你|帮我|帮忙|给我|再|看一下|看下|查一下|查下|看看|搜索一下|做一个|写一份|出一份|出一个|关于)[，, ]*)+/, '')
+    .replace(/^(?:could you |can you |please |help me )+/i, '')
+    .split(/[，。！？；,!?;]|\s+[–—]\s+/).find(part => part.trim())?.trim()
+    ?.replace(/^(?:请|帮我|你帮我|麻烦)(?:看下|查下|看看)?/, '')
+    .replace(/(?:怎么解决|怎么处理|怎么办|是什么原因|有什么|有哪些|如何|一下|好吗|可以吗|了吗|吗|呢|吧|了)+$/g, '')
+    .replace(/有什么|有哪些/g, '').trim() ?? '';
+}
+
 export function titleFromMessages(messages: Message[]): string {
-  const first = messages.find((m) => m.role === 'user');
-  if (!first) return '';
-  const t = first.content.trim().replace(/\s+/g, ' ');
-  return t.length > 40 ? t.slice(0, 40) + '…' : t;
+  let fallback = '';
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue;
+    const phrase = topic(msg.content);
+    fallback ||= phrase || msg.content.trim().slice(0, 12);
+    if (!phrase || /^(你好|好的?|是的?|嗯+|确认|继续|谢谢|收到|ok|yes|thanks)$/i.test(phrase)) continue;
+    const chars = Array.from(phrase);
+    const limit = /[\u3400-\u9fff]/.test(phrase) ? 14 : 32;
+    if (chars.length <= limit) return phrase;
+    const short = chars.slice(0, limit).join('');
+    return short.replace(/\s+\S*$/, part => part.length < 8 ? '' : part).trim() || short;
+  }
+  return fallback || messages.find(m => m.role === 'assistant' && !m.incomplete)?.content.trim().slice(0, 12) || '';
+}
+
+function displayChat(chat: Conversation) {
+  return chat.generatedTitle ? chat : { ...chat, title: titleFromMessages(chat.messages) || chat.title };
 }
 
 // One durable record per account + conversation. The synchronous mirror lets a
@@ -97,7 +122,7 @@ function legacyChats() {
         }] : [];
       }
       if (rows.some(c => !c.id || !Array.isArray(c.messages))) throw new Error('Invalid conversation');
-      entries.push({ key, raw, user, rows });
+      entries.push({ key, raw, user, rows: rows.map(displayChat) });
     } catch (error) { failed(error); }
   }
   return entries;
@@ -125,7 +150,7 @@ export async function initializeChatStore() {
         const existing = new Set<string>();
         for (const { user, id, chat } of request.result as RecordRow[]) {
           const rows = chats.get(user) ?? [];
-          rows.push(chat);
+          rows.push(displayChat(chat));
           chats.set(user, rows);
           existing.add(JSON.stringify([user, id]));
         }
@@ -156,7 +181,7 @@ export async function initializeChatStore() {
         const read = database.transaction(STORE).objectStore(STORE).get([user, id]);
         read.onsuccess = () => {
           if (loadConversations(user).find(c => c.id === id) !== before) return;
-          replace(user, id, read.result?.chat);
+          replace(user, id, read.result ? displayChat(read.result.chat) : undefined);
           external.forEach(fn => fn(user, id));
         };
         read.onerror = () => failed(read.error);
@@ -219,26 +244,55 @@ export function getActiveConvId(user: string): string | null {
   catch { return null; }
 }
 
+// Only merge metadata into an existing record. A slow title response must
+// never recreate a deleted conversation or replace a newer reply.
+function updateMetadata(user: string, id: string, patch: Partial<Pick<Conversation, 'title' | 'generatedTitle' | 'lastActiveAt'>>) {
+  const chat = loadConversations(user).find(c => c.id === id);
+  if (!chat) return;
+  const updated = { ...chat, ...patch };
+  if (!db) return persist(user, id, updated);
+  replace(user, id, updated);
+  const tx = db.transaction(STORE, 'readwrite');
+  const store = tx.objectStore(STORE);
+  const read = store.get([user, id]);
+  read.onsuccess = () => {
+    const row = read.result as RecordRow | undefined;
+    if (row) store.put({ ...row, chat: { ...row.chat, ...patch } });
+  };
+  tx.onabort = () => failed(tx.error);
+}
+
+const titling = new Set<string>();
+export async function nameHistoryChat(user: string, id: string, token: string) {
+  const chat = loadConversations(user).find(c => c.id === id);
+  const key = JSON.stringify([user, id]);
+  if (!chat || chat.generatedTitle || titling.has(key)) return;
+  const prompts = chat.messages.filter(m => m.role === 'user' && m.content.trim())
+    .slice(0, 4).map(m => m.content.trim().slice(0, 240));
+  if (!prompts.length) return;
+  titling.add(key);
+  try {
+    const res = await fetch('/api/chat/title', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(prompts), signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) return;
+    const { title } = await res.json();
+    if (typeof title !== 'string' || !title.trim() || title.length > 32 || /[\r\n]/.test(title)) return;
+    try {
+      updateMetadata(user, id, { title: title.trim(), generatedTitle: true });
+    } catch (error) { failed(error); }
+  } catch {
+    // Offline or no model configured: keep the locally extracted phrase.
+  } finally {
+    titling.delete(key);
+  }
+}
+
 export function setActiveConvId(user: string, id: string) {
   try {
     localStorage.setItem(ACTIVE_KEY(user), id);
-    const chat = loadConversations(user).find(c => c.id === id);
-    if (chat) {
-      const lastActiveAt = Date.now();
-      const updated = { ...chat, lastActiveAt };
-      if (db) {
-        // A view updates recency only, never an older copy of the messages.
-        replace(user, id, updated);
-        const tx = db.transaction(STORE, 'readwrite');
-        const store = tx.objectStore(STORE);
-        const read = store.get([user, id]);
-        read.onsuccess = () => {
-          const row = read.result as RecordRow | undefined;
-          if (row) store.put({ ...row, chat: { ...row.chat, lastActiveAt } });
-        };
-        tx.onabort = () => failed(tx.error);
-      } else persist(user, id, updated);
-    }
+    updateMetadata(user, id, { lastActiveAt: Date.now() });
     trimHistory(user);
   }
   catch (error) { failed(error); }
@@ -258,7 +312,8 @@ export function updateConvMessages(user: string, id: string, messages: Message[]
   const createdAt = old?.createdAt ?? messages[0].timestamp;
   persist(user, id, {
     id, messages, createdAt, lastActiveAt: Date.now(),
-    title: titleFromMessages(messages),
+    title: old?.generatedTitle ? old.title : titleFromMessages(messages),
+    generatedTitle: old?.generatedTitle,
     lastInputAt: messages.findLast(m => m.role === 'user')?.timestamp ?? old?.lastInputAt ?? createdAt,
   });
   trimHistory(user);

@@ -27,6 +27,7 @@ import {
   chatStorageError,
   loadConversations,
   getActiveConvId,
+  nameHistoryChat,
   setActiveConvId,
   createConversation,
   deleteConversation,
@@ -193,9 +194,12 @@ function AppInner() {
   const [activeIds, setActiveIds] = useState<Record<string, string>>({});
   const activeConvId = activeIds[activeUserId] ?? '';
   const selectChat = useCallback((user: string, id: string) => {
+    const previous = getActiveConvId(user);
+    const account = accounts.find(a => a.userId === user);
+    if (account && previous && previous !== id) void nameHistoryChat(user, previous, account.token);
     setActiveConvId(user, id);
     setActiveIds(old => ({ ...old, [user]: id }));
-  }, []);
+  }, [accounts]);
   // Email is the default way in while SMS signup is hidden; email covers
   // register / login / forgot-password with a password, and the admin form
   // exists solely so a freshly seeded admin can reach the forced

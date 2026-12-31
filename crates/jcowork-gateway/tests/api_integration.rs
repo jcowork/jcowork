@@ -6306,3 +6306,18 @@ async fn test_workspace_pdf_upload_and_index() {
     }
     eprintln!("Structured extraction: {}", index.get_doc_hash(path).await.unwrap().is_some_and(|s| !s.is_empty()));
 }
+
+#[tokio::test]
+async fn test_chat_title_is_private_and_rejects_verbose_output() {
+    let app = TestApp::new().await;
+    let prompts = json!(["你帮我看下今天北京有什么重要活动"]);
+    let res = app.make_request_with_token(None, "POST", "/api/chat/title", Some(prompts.clone())).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let (_, token) = app.provision_user().await;
+    let res = app.make_request_with_token(Some(&token), "POST", "/api/chat/title", Some(prompts)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    // The provider's generic mock reply exceeds the title limit.
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"title": null}));
+}

@@ -513,6 +513,7 @@ pub fn build_router(state: AppState) -> Router {
     // Protected routes (auth required)
     let protected = Router::new()
         .route("/api/chat", post(chat))
+        .route("/api/chat/title", post(chat_title).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/sessions", get(list_sessions))
         .route("/api/projects", get(projects::list).post(projects::change))
         .route("/api/ws/projects", get(projects::sharing::updates))
@@ -834,6 +835,15 @@ async fn auth_middleware(
         }
         Err(response) => response,
     }
+}
+
+async fn chat_title(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthUser>,
+    Json(prompts): Json<Vec<String>>,
+) -> impl IntoResponse {
+    let title = state.summary.chat_title(&user.user_id, &prompts).await;
+    Json(serde_json::json!({ "title": title }))
 }
 
 async fn chat(
