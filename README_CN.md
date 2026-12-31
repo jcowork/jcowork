@@ -144,9 +144,9 @@ jcowork-server
 
 **macOS 一键重建**
 
-准备好 Node.js 24+、npm、Rust 和 Tauri CLI 2 后，在仓库根目录运行 `./scripts/rebuild-mac.sh`。脚本会运行前端测试，构建前端和桌面应用，完成本地签名后退出旧版，安装到 `/Applications/Jcowork.app` 并重启。请先保存输入并等待正在执行的任务完成。
+准备好 Node.js 24+、npm、Rust 和 Tauri CLI 2 后，在仓库根目录运行 `./scripts/build-mac.sh`。脚本会运行前端测试，构建前端和桌面应用，完成本地签名后退出旧版，安装到 `/Applications/Jcowork.app` 并重启。请先保存输入并等待正在执行的任务完成。
 
-脚本会检查健康接口和前端资源。验证失败时尝试恢复原应用，成功后不保留旧版。仅构建和校验应用包可运行 `./scripts/rebuild-mac.sh --build-only`。
+脚本会检查健康接口和前端资源。验证失败时尝试恢复原应用，成功后不保留旧版。仅构建和校验应用包可运行 `./scripts/build-mac.sh --build-only`。
 
 **Ubuntu / Linux 系统依赖**（构建前必须安装）：
 
