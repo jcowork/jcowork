@@ -91,6 +91,8 @@ pub struct DoclingManager {
     /// Held while a start attempt is in progress so that concurrent callers
     /// serialise instead of spawning duplicate processes.
     start_lock: Mutex<()>,
+    // Background startup releases start_lock before the model has loaded.
+    child: std::sync::Mutex<Option<std::process::Child>>,
     /// Held while the dependency setup script is running.
     setup_lock: Mutex<()>,
     /// Current [`SetupState`] (atomic so it can be read without a lock).
@@ -105,6 +107,7 @@ impl DoclingManager {
     pub fn new() -> Self {
         Self {
             start_lock: Mutex::new(()),
+            child: std::sync::Mutex::new(None),
             setup_lock: Mutex::new(()),
             setup_state: AtomicU8::new(SetupState::NotStarted.as_u8()),
             last_setup_error: std::sync::Mutex::new(None),
@@ -119,7 +122,17 @@ impl DoclingManager {
     /// Base URL of the Docling service (from env or default).
     pub fn service_url() -> String {
         std::env::var("DOCLING_SERVICE_URL")
-            .unwrap_or_else(|_| "http://localhost:50060".to_string())
+            .unwrap_or_else(|_| "http://127.0.0.1:50060".to_string())
+            .trim_end_matches('/').to_owned()
+    }
+
+    /// Never route local health checks, uploads or embeddings through a system proxy.
+    pub fn client_builder(url: &str) -> reqwest::ClientBuilder {
+        let builder = reqwest::Client::builder();
+        let local = reqwest::Url::parse(url).ok().is_some_and(|u| {
+            matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        });
+        if local { builder.no_proxy() } else { builder }
     }
 
     // ------------------------------------------------------------------
@@ -729,7 +742,7 @@ except Exception as e:
 
     /// Check if the Docling `/health` endpoint responds.
     async fn check_health(service_url: &str) -> bool {
-        let client = match reqwest::Client::builder()
+        let client = match Self::client_builder(service_url)
             .timeout(std::time::Duration::from_secs(3))
             .build()
         {
@@ -737,13 +750,29 @@ except Exception as e:
             Err(_) => return false,
         };
         match client.get(format!("{}/health", service_url)).send().await {
-            Ok(resp) => resp.status().is_success(),
+            Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await
+                .is_ok_and(|body| body["status"] == "ok" && body["docling_loaded"] != false),
+            Ok(_) => false,
             Err(_) => false,
         }
     }
 
     /// Spawn the Docling uvicorn process.
     fn spawn_service(&self, python: &PathBuf, app_dir: &PathBuf) -> Result<()> {
+        let mut process = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = process.as_mut() {
+            if child.try_wait()?.is_none() {
+                return Ok(());
+            }
+            *process = None;
+        }
+        // A previous app instance can leave a healthy but busy service behind.
+        // An HTTP timeout alone does not mean the port is free.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 50060));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok() {
+            anyhow::bail!("Docling port 50060 is already in use but its health check failed");
+        }
+
         let home = std::env::var("HOME")
             .unwrap_or_else(|_| "/tmp".to_string());
         let assets_dir = format!("{}/.jcowork/data/docling_assets", home);
@@ -774,7 +803,7 @@ except Exception as e:
             .context("Failed to spawn Docling service process")?;
 
         info!(pid = child.id(), "Docling service process spawned");
-        // We intentionally do not wait on the child — it runs as a daemon.
+        *process = Some(child);
         Ok(())
     }
 

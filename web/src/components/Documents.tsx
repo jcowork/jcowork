@@ -387,91 +387,9 @@ export default function Documents({ userId, token }: DocumentsProps) {
     setUploading(true);
     setStatusMessage('');
     try {
-      // Check if any files need Docling parsing (PDF / Word / PowerPoint)
-      const needsDocling = Array.from(files).some(f =>
-        /\.(pdf|doc|docx|ppt|pptx)$/i.test(f.name)
-      );
-
-      if (needsDocling) {
-        // Check Docling service status
-        setStatusMessage(t('doclingChecking'));
-        try {
-          const statusRes = await fetch('/api/docling/status', {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (statusRes.ok) {
-            const status = await statusRes.json();
-            if (!status.running) {
-              if (status.setup === 'installing') {
-                // Fresh install: dependencies are being installed in the
-                // background. Do not block — proceed with the upload. When the
-                // lightweight pdftext parser is already available, PDFs are
-                // fully searchable now; structured parsing unlocks later.
-                setStatusMessage(status.pdftext_ready ? t('doclingInstallingPdfReady') : t('doclingInstalling'));
-              } else if (status.setup === 'failed') {
-                // Even on failure, pdftext may have installed in phase 1, so
-                // PDF uploads can still succeed via the fallback parser.
-                setStatusMessage(status.pdftext_ready ? t('doclingInstallingPdfReady') : t('doclingSetupFailed'));
-              } else {
-                // Start Docling service
-                setStatusMessage(t('doclingStarting'));
-                const startRes = await fetch('/api/docling/start', {
-                  method: 'POST',
-                  headers: { Authorization: `Bearer ${token}` },
-                });
-                if (startRes.ok) {
-                  // Poll until service is ready
-                  const maxWait = 180000; // 3 minutes
-                  const pollInterval = 3000;
-                  const start = Date.now();
-                  let ready = false;
-                  let installing = false;
-                  while (Date.now() - start < maxWait) {
-                    await new Promise(r => setTimeout(r, pollInterval));
-                    try {
-                      const pollRes = await fetch('/api/docling/status', {
-                        headers: { Authorization: `Bearer ${token}` },
-                      });
-                      if (pollRes.ok) {
-                        const pollStatus = await pollRes.json();
-                        if (pollStatus.running) {
-                          ready = true;
-                          break;
-                        }
-                        if (pollStatus.setup === 'installing') {
-                          // Dependency install takes longer than the wait
-                          // window — keep the upload flowing.
-                          installing = true;
-                          break;
-                        }
-                      }
-                    } catch { /* keep polling */ }
-                  }
-                  if (installing) {
-                    setStatusMessage(t('doclingInstalling'));
-                  } else if (!ready) {
-                    setStatusMessage(t('doclingStartFailed'));
-                    setUploading(false);
-                    return;
-                  } else {
-                    setStatusMessage(t('doclingReady'));
-                  }
-                } else {
-                  const errData = await startRes.json().catch(() => null);
-                  setStatusMessage(`${t('doclingStartFailed')}: ${errData?.message || 'unknown error'}`);
-                  setUploading(false);
-                  return;
-                }
-              }
-            }
-          }
-        } catch {
-          // Status check failed — proceed with upload anyway, backend will auto-start
-        }
-      }
-
-      // Upload files
-      setStatusMessage(t('pdfParsing'));
+      // Save the original first. The gateway handles Docling startup and
+      // PDF text extraction, including when the service is unavailable.
+      setStatusMessage(t('uploadIndexing'));
       const formData = new FormData();
       // Send target directory
       formData.append('path', currentDir || '.');
@@ -485,32 +403,25 @@ export default function Documents({ userId, token }: DocumentsProps) {
       });
       if (res.ok) {
         const data = await res.json();
-        await loadRoot();
-        // Show indexing status
-        if (data.files) {
-          const failed = data.files.filter((f: any) => !f.indexed);
-          if (failed.length > 0) {
-            const msgs = failed.map((f: any) => `${f.filename}: ${f.index_error || 'indexing failed'}`).join('\n');
-            alert(`Upload succeeded but indexing failed for:\n${msgs}\n\nYou can try re-indexing from the directory menu.`);
-            setStatusMessage('');
-          } else {
-            setStatusMessage(t('doclingReady'));
-            // Clear status after 3 seconds
-            setTimeout(() => setStatusMessage(''), 3000);
-          }
+        // A refresh error does not mean that the server rejected the upload.
+        await reloadTree().catch(() => setLoading(false));
+        const pending = data.files?.filter((file: { indexed: boolean }) => !file.indexed)
+          .map((file: { filename: string }) => file.filename);
+        if (pending?.length) {
+          setStatusMessage(t('uploadIndexPending') + pending.join('、'));
         } else {
-          setStatusMessage('');
+          setStatusMessage(t('uploadIndexed'));
+          setTimeout(() => setStatusMessage(prev => prev === t('uploadIndexed') ? '' : prev), 3000);
         }
       } else {
-        const err = await res.json();
-        alert(err.error || 'Upload failed');
-        setStatusMessage('');
+        const err = await res.json().catch(() => null);
+        setStatusMessage(err?.error || t('docUploadFailed'));
       }
     } catch {
-      alert('Network error');
-      setStatusMessage('');
+      setStatusMessage(t('docUploadFailed'));
+    } finally {
+      setUploading(false);
     }
-    setUploading(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -998,7 +909,8 @@ export default function Documents({ userId, token }: DocumentsProps) {
                   opacity: 0, fontSize: 12, flexShrink: 0, cursor: 'pointer',
                   transition: 'opacity 0.15s', color: '#58a6ff',
                 }}
-                onClick={(e) => { e.stopPropagation(); setCurrentDir(node.path); fileInputRef.current?.click(); }}
+                aria-disabled={uploading}
+                onClick={(e) => { e.stopPropagation(); if (uploading) return; setCurrentDir(node.path); fileInputRef.current?.click(); }}
                 title={t('upload')}
               >
                 ⬆
@@ -1236,14 +1148,14 @@ export default function Documents({ userId, token }: DocumentsProps) {
           <div style={{
             padding: '8px 16px',
             borderBottom: '1px solid #333',
-            background: statusMessage.includes(t('doclingStartFailed')) ? '#3a1a1a' : '#1a2a3a',
-            color: statusMessage.includes(t('doclingStartFailed')) ? '#ff8888' : '#8ab4f8',
+            background: !uploading && statusMessage !== t('uploadIndexed') ? '#3a1a1a' : '#1a2a3a',
+            color: !uploading && statusMessage !== t('uploadIndexed') ? '#ff8888' : '#8ab4f8',
             fontSize: 12,
             display: 'flex',
             alignItems: 'center',
             gap: 8,
           }}>
-            <span>{statusMessage.includes(t('doclingStartFailed')) ? '❌' : '⏳'}</span>
+            <span>{uploading ? '⏳' : statusMessage === t('uploadIndexed') ? '✓' : '⚠️'}</span>
             <span>{statusMessage}</span>
           </div>
         )}

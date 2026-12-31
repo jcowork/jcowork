@@ -414,7 +414,10 @@ const translations = {
     doclingInstalling: '首次使用：正在后台安装文档解析依赖（需联网），不影响对话；安装完成前文档索引暂不可用',
     doclingInstallingPdfReady: '首次使用：正在后台安装完整文档解析依赖（需联网）；PDF 已可上传并进行全文检索，安装完成后将自动支持结构化解析与语义搜索',
     doclingSetupFailed: '文档解析依赖安装失败，请检查网络后重启应用重试',
-    pdfParsing: 'PDF 正在解析中...',
+    uploadIndexing: '正在上传文件并建立索引…',
+    uploadIndexed: '文件已上传，索引已建立',
+    uploadIndexPending: '文件已保存，以下文件未能建立索引，请稍后重新索引：',
+    docUploadFailed: '上传未完成，请检查网络和文件列表后重试',
 
     // Schedule
     reminders: '提醒',
@@ -1147,7 +1150,10 @@ const translations = {
     doclingInstalling: 'First run: installing document parsing dependencies in the background (needs internet). Chat is unaffected; document indexing is unavailable until installation finishes',
     doclingInstallingPdfReady: 'First run: installing full document parsing dependencies in the background (needs internet). PDFs can already be uploaded and full-text searched; structured parsing and semantic search unlock once installation finishes',
     doclingSetupFailed: 'Document parsing dependency installation failed. Check your network and restart the app to retry',
-    pdfParsing: 'PDF is being parsed...',
+    uploadIndexing: 'Uploading and indexing files…',
+    uploadIndexed: 'Files uploaded and indexed',
+    uploadIndexPending: 'Files saved. Retry indexing these files later: ',
+    docUploadFailed: 'Upload incomplete. Check your connection and file list before retrying.',
 
     // Schedule
     reminders: 'Reminders',

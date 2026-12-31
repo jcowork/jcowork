@@ -519,6 +519,15 @@ impl WorkspaceIndex {
         .execute(&self.pool)
         .await?;
 
+        // Preserve the row for file visibility and incremental re-indexing,
+        // but never mark a placeholder as searchable or embed the error text.
+        if matches!(content_type, "pdf" | "word" | "presentation")
+            && (content_text.trim().is_empty() || content_text.starts_with("[Document parse"))
+        {
+            self.delete_file_chunks(file_path).await?;
+            anyhow::bail!("Document saved but no text was extracted; retry indexing later");
+        }
+
         // For parsed documents and Markdown files, also store chunks for
         // vector search
         if matches!(ext.as_str(), "pdf" | "doc" | "docx" | "ppt" | "pptx" | "md" | "markdown") && !content_text.is_empty() {
@@ -1382,17 +1391,24 @@ impl WorkspaceIndex {
     /// the desktop app where the service is not started alongside the server).
     /// Returns the structured Markdown content and the document hash (for image assets).
     async fn parse_with_docling(&self, source_path: &str, file_path: &str, _workspace_root: &str) -> Result<(String, String)> {
-        let service_url = std::env::var("DOCLING_SERVICE_URL")
-            .unwrap_or_else(|_| "http://localhost:50060".to_string());
+        let service_url = crate::DoclingManager::service_url();
 
         // Ensure the Docling service is running (auto-start if needed).
         let manager = crate::docling_manager::DoclingManager::global();
         if !manager.is_healthy().await {
             info!("Docling service not reachable, attempting auto-start");
-            manager.ensure_running().await?;
+            let pdf = source_path.to_ascii_lowercase().ends_with(".pdf");
+            if pdf && manager.pdftext_ready() {
+                // Keep the service warming up, but use pdftext for this upload
+                // if the model is not ready within the short startup budget.
+                tokio::time::timeout(std::time::Duration::from_secs(8), manager.ensure_running())
+                    .await.map_err(|_| anyhow::anyhow!("Docling is still starting"))??;
+            } else {
+                manager.ensure_running().await?;
+            }
         }
 
-        let client = reqwest::Client::builder()
+        let client = crate::DoclingManager::client_builder(&service_url)
             .timeout(std::time::Duration::from_secs(180))
             .build()?;
         
@@ -1477,8 +1493,8 @@ impl WorkspaceIndex {
         let embeddings = match embedding_client.embed_batch(&text_refs).await {
             Ok(e) => e,
             Err(e) => {
-                warn!(err = %e, "Embedding service unavailable, skipping vector indexing");
-                return Ok(());
+                warn!(err = %e, "Embedding service unavailable, storing text chunks only");
+                Vec::new()
             }
         };
         
@@ -1501,7 +1517,7 @@ impl WorkspaceIndex {
         };
         
         // Store chunks and embeddings
-        for (chunk, embedding) in chunks.into_iter().zip(embeddings.into_iter()) {
+        for (position, chunk) in chunks.into_iter().enumerate() {
             // Insert chunk
             let chunk_id: i64 = sqlx::query_scalar(
                 r#"
@@ -1519,8 +1535,9 @@ impl WorkspaceIndex {
             .fetch_one(&self.pool)
             .await?;
             
-            // Insert embedding into DB
-            let embedding_bytes = embedding_to_bytes(&embedding);
+            // Text chunks remain available for the preview even without vectors.
+            let Some(embedding) = embeddings.get(position) else { continue };
+            let embedding_bytes = embedding_to_bytes(embedding);
             sqlx::query(
                 "INSERT INTO chunk_embeddings (chunk_id, embedding) VALUES (?1, ?2)"
             )
@@ -1531,7 +1548,7 @@ impl WorkspaceIndex {
             
             // Add to HNSW index
             if let Some(ref vi) = vector_index {
-                let _ = vi.add(chunk_id, &embedding);
+                let _ = vi.add(chunk_id, embedding);
             }
         }
         

@@ -349,11 +349,10 @@ pub(crate) async fn get_document_image(
     };
 
     // Proxy to Docling service
-    let service_url = std::env::var("DOCLING_SERVICE_URL")
-        .unwrap_or_else(|_| "http://localhost:50060".to_string());
+    let service_url = jcowork_storage::DoclingManager::service_url();
     let image_url = format!("{}/assets/{}/{}", service_url, doc_hash, query.filename);
 
-    let client = match reqwest::Client::builder()
+    let client = match jcowork_storage::DoclingManager::client_builder(&service_url)
         .timeout(std::time::Duration::from_secs(10))
         .build()
     {

@@ -50,7 +50,7 @@ impl EmbeddingClient {
         Self {
             service_url: service_url.trim_end_matches('/').to_string(),
             dimension,
-            client: reqwest::Client::builder()
+            client: crate::DoclingManager::client_builder(service_url)
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("Failed to build HTTP client"),
@@ -61,8 +61,7 @@ impl EmbeddingClient {
     ///
     /// Reads `DOCLING_SERVICE_URL` and `EMBEDDING_DIM` from the environment.
     pub fn from_env() -> Result<Self> {
-        let service_url = std::env::var("DOCLING_SERVICE_URL")
-            .unwrap_or_else(|_| "http://localhost:50060".to_string());
+        let service_url = crate::DoclingManager::service_url();
         let dimension: usize = std::env::var("EMBEDDING_DIM")
             .unwrap_or_else(|_| "384".to_string())
             .parse()

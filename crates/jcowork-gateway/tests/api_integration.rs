@@ -6273,3 +6273,36 @@ async fn project_sharing_permissions_and_revocation() {
             .is_empty()
     );
 }
+
+/// Run with a local text-layer PDF and either Docling or the pdftext fallback.
+#[tokio::test]
+#[ignore = "requires JCOWORK_TEST_PDF and local PDF parsing dependencies"]
+async fn test_workspace_pdf_upload_and_index() {
+    use tower::ServiceExt;
+    let app = TestApp::new().await;
+    let (user, token) = app.provision_user().await;
+    let bytes = std::fs::read(std::env::var("JCOWORK_TEST_PDF").unwrap()).unwrap();
+    let mut body = b"--boundary\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\npdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample.PDF\"\r\nContent-Type: application/pdf\r\n\r\n".to_vec();
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(b"\r\n--boundary--\r\n");
+    let request = Request::post("/api/workspace/upload")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "multipart/form-data; boundary=boundary")
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+    ).unwrap();
+    let path = "pdf/sample.PDF";
+    assert_eq!(std::fs::read(format!("{}/{user}/workspace/{path}", app.data_dir)).unwrap(), bytes);
+    assert_eq!(result["files"][0]["indexed"], true, "{result}");
+    let index = jcowork_storage::WorkspaceIndex::cached(&app.data_dir, &user).await.unwrap();
+    assert!(!index.needs_index(path).await.unwrap());
+    assert!(!index.get_file_chunks(path).await.unwrap().is_empty());
+    if let Ok(term) = std::env::var("JCOWORK_TEST_PDF_TERM") {
+        assert!(!index.search(&term, 10).await.unwrap().is_empty());
+    }
+    eprintln!("Structured extraction: {}", index.get_doc_hash(path).await.unwrap().is_some_and(|s| !s.is_empty()));
+}
