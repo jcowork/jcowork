@@ -52,6 +52,7 @@ impl UserStore {
         summary: &str,
         body: &str,
         plan: Option<&NoticePlan>,
+        sharing: Option<&super::shares::ShareChange>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let result = if revision == 1 {
@@ -81,6 +82,9 @@ impl UserStore {
         };
         if result.rows_affected() != 1 {
             return Ok(false);
+        }
+        if let Some(change) = sharing {
+            change.apply(&mut tx, user, id).await?;
         }
         if let Some(plan) = plan {
             sqlx::query("DELETE FROM project_notices WHERE owner=? AND project=? AND task=? AND sent IS NULL

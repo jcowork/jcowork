@@ -4,6 +4,7 @@
 //! This allows user lookup before a per-user DB is initialized.
 
 pub mod notices;
+pub mod shares;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteJournalMode, SqliteLockingMode};
@@ -193,21 +194,18 @@ impl UserStore {
             body TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(owner,id)
         )").execute(&pool).await?;
         notices::migrate(&pool).await?;
+        shares::migrate(&pool).await?;
         Ok(Self { pool })
     }
 
-    pub async fn project_list(&self, user: &str) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar("SELECT summary FROM projects WHERE owner=? ORDER BY updated_at DESC")
-            .bind(user).fetch_all(&self.pool).await?)
-    }
-
     /// Remove references from active and archived projects in one transaction.
-    pub async fn unlink_knowledge_base(&self, user: &str, name: &str, actor: &str) -> Result<()> {
+    pub async fn unlink_knowledge_base(&self, user: &str, name: &str, actor: &str) -> Result<Vec<String>> {
         let mut tx = self.pool.begin().await?;
         let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
             "SELECT id,revision,summary,body FROM projects WHERE owner=? AND EXISTS
              (SELECT 1 FROM json_each(projects.body,'$.bases') WHERE value=?)"
         ).bind(user).bind(name).fetch_all(&mut *tx).await?;
+        let affected = rows.iter().map(|row|row.0.clone()).collect();
         for (id, rev, summary, body) in rows {
             let mut body: serde_json::Value = serde_json::from_str(&body)?;
             let mut summary: serde_json::Value = serde_json::from_str(&summary)?;
@@ -227,12 +225,7 @@ impl UserStore {
                 .bind(user).bind(id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn project_read(&self, user: &str, id: &str) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar("SELECT body FROM projects WHERE owner=? AND id=?")
-            .bind(user).bind(id).fetch_optional(&self.pool).await?)
+        Ok(affected)
     }
 
     pub async fn remember_device(&self, user: &str, id: &str, digest: &[u8], version: &str) -> Result<()> {

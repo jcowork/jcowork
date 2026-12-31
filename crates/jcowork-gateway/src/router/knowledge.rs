@@ -580,10 +580,11 @@ async fn delete_base(
                 index.remove_file(&doc.file_path).await?;
             }
         }
-        state
-            .user_store
-            .unlink_knowledge_base(lib.user, name, &auth.username)
-            .await?;
+        let affected = state.user_store.unlink_knowledge_base(lib.user, name, &auth.username).await?;
+        for id in affected {
+            let recipients = state.user_store.project_collaborators(lib.user, &id).await.unwrap_or_default();
+            super::projects::sharing::notify(lib.user,&id,&recipients,None,true);
+        }
         Ok(())
     }
     .await;

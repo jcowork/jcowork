@@ -35,7 +35,7 @@ pub(crate) mod providers;
 pub(crate) mod public_users;
 pub(crate) mod rsi;
 pub(crate) mod settings;
-mod projects;
+pub(crate) mod projects;
 pub use projects::notices::start as start_project_notifications;
 mod device;
 pub mod knowledge;
@@ -515,6 +515,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/sessions", get(list_sessions))
         .route("/api/projects", get(projects::list).post(projects::change))
+        .route("/api/ws/projects", get(projects::sharing::updates))
+        .route("/api/projects/{id}/candidates", get(projects::sharing::candidates))
+        .route("/api/projects/{id}/documents", get(knowledge::chat::browse))
         .route("/api/projects/directory", get(projects::directory))
         .route("/api/projects/{id}/drafts", get(knowledge::chat::drafts).post(knowledge::chat::decide))
         .route("/api/projects/{id}", get(projects::read))
@@ -876,6 +879,11 @@ async fn ws_upgrade(
         .and_then(|s| s.split_once('_'))
         .map(|(id,_)|id.to_owned())
         .or_else(|| params.get("project").cloned());
+    if let Some(id) = &project {
+        if projects::chat_bases(&state, &user_id, id).await.is_err() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let scope = project.as_ref().map(|id| (id.clone(), conv.clone()));
     let tool_registry = state.tool_registry.clone();
     let conv = match project {

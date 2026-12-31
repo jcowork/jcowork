@@ -1,6 +1,7 @@
-//! Private project workspaces. Feishu recipients only receive explicitly
+//! Shared project workspaces. Feishu recipients only receive explicitly
 //! dispatched tasks or reports, never access to the owner's document tree.
 mod chat_tasks;
+pub(crate) mod sharing;
 pub(super) mod notices;
 use super::{knowledge::Feishu, AppState, AuthUser};
 use anyhow::{bail, ensure, Context, Result};
@@ -208,13 +209,17 @@ pub(crate) async fn list(
         .map_err(fail)?;
     Ok(Json(json!(items)))
 }
-pub(super) async fn chat_bases(state:&AppState,user:&str,id:&str)->Result<Vec<String>>{
-    Ok(chat_project(state,user,id).await?.1)
+pub(super) async fn chat_bases(state: &AppState, user: &str, id: &str) -> Result<Vec<String>> {
+    Ok(chat_project(state, user, id).await?.1)
 }
-pub(super) async fn chat_project(state:&AppState,user:&str,id:&str)->Result<(String,Vec<String>)>{
-    let p=load(state,user,ident(id)?).await?;
-    ensure!(!p.archived,"项目已归档");
-    Ok((p.name,p.bases))
+pub(super) async fn chat_project(
+    state: &AppState,
+    user: &str,
+    id: &str,
+) -> Result<(String, Vec<String>)> {
+    let p = load(state, user, ident(id)?).await?;
+    ensure!(!p.archived, "项目已归档");
+    Ok((p.name, p.bases))
 }
 async fn load(state: &AppState, user: &str, id: &str) -> Result<Project> {
     let raw = state
@@ -229,10 +234,10 @@ pub(crate) async fn read(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Api {
-    Ok(Json(json!(load(&state, &user.user_id, &id)
-        .await
-        .map_err(fail)?)))
+    let project = load(&state, &user.user_id, &id).await.map_err(fail)?;
+    sharing::view(&state, &user.user_id, &project).await
 }
+
 #[derive(Deserialize)]
 pub(crate) struct Directory {
     kind: String,
@@ -551,7 +556,15 @@ pub(crate) async fn change(
     save(&state, &user.user_id, &user.username, cmd).await
 }
 
-async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
+async fn save(state: &AppState, viewer: &str, actor: &str, cmd: Action) -> Api {
+    let store = &state.user_store;
+    let owner = if cmd.action == "create" {
+        viewer.to_owned()
+    } else {
+        store.project_owner(viewer, &cmd.id).await.map_err(fail)?.id
+    };
+    let user = owner.as_str();
+    let is_owner = user == viewer;
     let _guard = project_guard(user).await;
     let mut p = if cmd.action == "create" {
         Project {
@@ -559,6 +572,20 @@ async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
             ..Default::default()
         }
     } else {
+        // Recheck access after taking the creator's lock, including queued writes.
+        let creator = store.project_owner(viewer, &cmd.id).await.map_err(fail)?;
+        if creator.id != owner
+            || (!is_owner
+                && !matches!(
+                    cmd.action.as_str(),
+                    "edit" | "task" | "deleteTask" | "note" | "leave"
+                ))
+        {
+            return Err(sharing::forbidden(&format!(
+                "仅项目创建者 {} 可执行此操作",
+                creator.username
+            )));
+        }
         load(state, user, &cmd.id).await.map_err(fail)?
     };
     if p.rev != cmd.rev {
@@ -567,30 +594,83 @@ async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
             Json(json!({"error":"项目有新改动，请刷新后重试"})),
         ));
     }
-    if p.archived && cmd.action != "restore" {
+    let current = store
+        .project_collaborators(user, &p.id)
+        .await
+        .map_err(fail)?;
+    if cmd.action == "delete" {
+        if !p.archived || string(&cmd.data, "name") != p.name {
+            return Err(fail("请先归档项目，并输入完整项目名称确认删除"));
+        }
+        if !store
+            .delete_archived_project(user, &p.id, p.rev)
+            .await
+            .map_err(fail)?
+        {
+            return Err(fail("项目已变更，请刷新"));
+        }
+        sharing::notify(user, &p.id, &current, None, true);
+        return Ok(Json(json!({"deleted":true})));
+    }
+    if p.archived && !matches!(cmd.action.as_str(), "restore" | "unshare" | "leave") {
         return Err(fail("请先恢复已归档项目"));
     }
     let deleting = cmd.action == "deleteTask";
     let schedule = matches!(cmd.action.as_str(), "task" | "sync");
-    let old = p.tasks.iter().find(|t| t.id == string(&cmd.data, "id")).cloned();
-    let (event, task) = apply(state, user, &mut p, cmd)
-        .await
-        .map_err(fail)?;
+    let old = p
+        .tasks
+        .iter()
+        .find(|t| t.id == string(&cmd.data, "id"))
+        .cloned();
+    let invalidate = matches!(cmd.action.as_str(), "archive" | "unlinkBase");
+    let leaving = cmd.action == "leave";
+    let mut sharing_change = None;
+    let (event, task) = if matches!(cmd.action.as_str(), "share" | "unshare" | "leave") {
+        let (text, change) = sharing::prepare(state, user, viewer, &cmd, &current)
+            .await
+            .map_err(fail)?;
+        sharing_change = Some(change);
+        (text, String::new())
+    } else {
+        apply(state, user, &mut p, cmd).await.map_err(fail)?
+    };
     p.validate().map_err(fail)?;
     let plan = if deleting {
         Some(jcowork_storage::user_store::notices::NoticePlan {
-            task: task.clone(), replace_assignment: true, replace_reminder: true, jobs: vec![],
+            task: task.clone(),
+            replace_assignment: true,
+            replace_reminder: true,
+            jobs: vec![],
         })
     } else if schedule {
-        let t = p.tasks.iter().find(|t| t.id == task).ok_or_else(|| fail("任务不存在"))?;
-        Some(notices::plan(user, &p, old.as_ref(), t, chrono::Utc::now().timestamp()).map_err(fail)?)
-    } else { None };
+        let t = p
+            .tasks
+            .iter()
+            .find(|t| t.id == task)
+            .ok_or_else(|| fail("任务不存在"))?;
+        Some(
+            notices::plan(user, &p, old.as_ref(), t, chrono::Utc::now().timestamp())
+                .map_err(fail)?,
+        )
+    } else {
+        None
+    };
     p.rev += 1;
-    p.history.push(json!({"at":chrono::Utc::now().timestamp_millis(),"text":event,"task":task,"actor":actor}));
+    p.history.push(
+        json!({"at":chrono::Utc::now().timestamp_millis(),"text":event,"task":task,"actor":actor}),
+    );
     let raw = serde_json::to_string(&p).map_err(fail)?;
     let ok = state
         .user_store
-        .project_write(user, &p.id, p.rev, &p.summary().to_string(), &raw, plan.as_ref())
+        .project_write(
+            user,
+            &p.id,
+            p.rev,
+            &p.summary().to_string(),
+            &raw,
+            plan.as_ref(),
+            sharing_change.as_ref(),
+        )
         .await
         .map_err(fail)?;
     if !ok {
@@ -599,12 +679,19 @@ async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
             Json(json!({"error":"项目已更新，请刷新"})),
         ));
     }
-    let mut response=json!(p);
-    if let Some(job)=plan.as_ref().and_then(|plan|plan.jobs.iter().find(|j|j.kind=="assignment")) {
-        response["notification"]=match notices::deliver(state,job).await {
-            Ok(true)=>json!("sent"),
-            Ok(false)=>json!("pending"),
-            Err(e)=>{
+    sharing::notify(user, &p.id, &current, sharing_change.as_ref(), invalidate);
+    if leaving {
+        return Ok(Json(json!({"left":true})));
+    }
+    let Json(mut response) = sharing::view(state, viewer, &p).await?;
+    if let Some(job) = plan
+        .as_ref()
+        .and_then(|plan| plan.jobs.iter().find(|j| j.kind == "assignment"))
+    {
+        response["notification"] = match notices::deliver(state, job).await {
+            Ok(true) => json!("sent"),
+            Ok(false) => json!("pending"),
+            Err(e) => {
                 tracing::warn!(notice=%job.id,"项目通知待重试: {e}");
                 json!("pending")
             }
@@ -612,6 +699,7 @@ async fn save(state: &AppState, user: &str, actor: &str, cmd: Action) -> Api {
     }
     Ok(Json(response))
 }
+
 fn completed(remote:&Value)->bool{
     remote["status"]=="done" || remote["completed_at"].as_i64().unwrap_or(0)>0 ||
         string(remote,"completed_at").parse::<i64>().unwrap_or(0)>0

@@ -1094,3 +1094,60 @@ html.qp-window .qp-panel {
 .qp-card-link:hover { background: rgba(34, 211, 238, 0.16); }
 
 
+
+[data-reply] > .msg-copy-btn {
+  display: flex;
+  align-items: center;
+  background: #131b2cf5;
+  border: 1px solid #30405c;
+  border-radius: 7px;
+  padding: 2px;
+}
+.save-reply-image {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 23px;
+  background: transparent;
+  border: 0;
+  color: #9babc4;
+  cursor: pointer;
+}
+.save-reply-image:hover { color: #8ebaff; }
+.save-reply-image:disabled { cursor: progress; }
+.msg-copy-btn:focus-within { opacity: 1 !important; }
+@media (hover: none) {
+  [data-reply] > .msg-copy-btn {
+    position: static !important;
+    opacity: 1 !important;
+    margin: 8px 0 0 auto;
+    width: fit-content;
+  }
+  [data-reply] > .msg-copy-btn button { min-width: 34px; min-height: 32px; }
+}
+
+.reply-image-page {
+  position: fixed;
+  left: -100000px;
+  top: 0;
+  width: 760px;
+  padding: 32px;
+  background: #131b2c;
+  color: #dce7ff;
+  overflow-wrap: anywhere;
+}
+.reply-image-page .markdown-body { font-size: 16px; }
+.reply-image-page pre, .reply-image-page pre code {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+  overflow: visible;
+}
+.reply-image-page .gui-scroll {
+  max-height: none !important;
+  overflow: visible !important;
+  flex-wrap: wrap;
+}
+.reply-image-page [style*="text-overflow: ellipsis"] {
+  white-space: normal !important;
+  overflow: visible !important;
+}

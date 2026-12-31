@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useT } from '../i18n';
 import { API_BASE } from '../config';
-import { type Conversation } from '../chatStore';
+import { activity, type Conversation } from '../chatStore';
 
 interface SidebarProps {
   accounts: { userId: string; username: string }[];
@@ -45,9 +45,6 @@ interface SidebarProps {
 export default function Sidebar({ accounts, activeUserId, streamingAccounts, unreadAccounts, onSwitchAccount, onAddAccount, onRemoveAccount, onLogout, onFeed, onChat, onSettings, onSchedule, onMemory, onProjects, onSkills, onDocuments, currentView, conversations, activeConvId, onNewChat, onSelectConversation, onDeleteConversation, mobileOpen, onClose, publicUsers, viewingPublicUserId, onOpenPublicUser, isAdmin, onAdminUsers, rsiEnabled, onRsi, onToggleRsi }: SidebarProps) {
   const t = useT();
   const [historyOpen, setHistoryOpen] = useState(true);
-  // History list shows only the first few chats by default; the rest sit
-  // behind an expand toggle below the visible ones.
-  const [showAllHistory, setShowAllHistory] = useState(false);
   // window.confirm is unsupported in Tauri's WKWebView, use a custom modal
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   // Contacts section state
@@ -89,16 +86,10 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
     return next;
   });
 
-  // Show all conversations with messages (except the currently active one)
   const historyConvs = conversations
-    .filter((c) => c.messages.length > 0 && c.id !== activeConvId)
-    .sort((a, b) => b.lastInputAt - a.lastInputAt);
+    .filter(c => c.messages.length > 0)
+    .sort((a, b) => activity(b) - activity(a));
 
-  // By default only the most recent HISTORY_CHAT_VISIBLE history chats
-  // render; an expand toggle below them reveals the rest.
-  const HISTORY_CHAT_VISIBLE = 3;
-  const hiddenHistoryCount = Math.max(0, historyConvs.length - HISTORY_CHAT_VISIBLE);
-  const visibleHistoryConvs = showAllHistory ? historyConvs : historyConvs.slice(0, HISTORY_CHAT_VISIBLE);
 
   const NAV_ITEMS = [
     { key: 'feed', label: t('tabFeed') },
@@ -466,7 +457,7 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                   </button>
                   {isChat && (
                     <button
-                      onClick={(e) => { e.stopPropagation(); onNewChat(); }}
+                      onClick={(e) => { e.stopPropagation(); setHistoryOpen(true); onNewChat(); }}
                       title={t('newChat')}
                       className="tech-icon-btn"
                       style={{
@@ -510,13 +501,13 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                 </div>
                 {/* History task chats dropdown */}
                 {isChat && historyOpen && (
-                  <div style={{ marginBottom: 6 }}>
+                  <div style={{ marginBottom: 6, maxHeight: '40vh', overflowY: 'auto' }}>
                     {historyConvs.length === 0 ? (
                       <div style={{ padding: '4px 12px 4px 24px', fontSize: 12, color: '#666' }}>
                         {t('noHistoryChat')}
                       </div>
                     ) : (
-                      visibleHistoryConvs.map((c) => (
+                      historyConvs.map((c) => (
                         <div
                           key={c.id}
                           className={`hist-item side-item${c.id === activeConvId ? ' hist-active side-active' : ''}`}
@@ -564,24 +555,6 @@ export default function Sidebar({ accounts, activeUserId, streamingAccounts, unr
                           </button>
                         </div>
                       ))
-                    )}
-                    {hiddenHistoryCount > 0 && (
-                      <div style={{ padding: '2px 12px 4px 20px' }}>
-                        <button
-                          onClick={() => setShowAllHistory(!showAllHistory)}
-                          style={{
-                            padding: '2px 10px',
-                            borderRadius: 10,
-                            border: '1px solid rgba(120,140,180,0.3)',
-                            background: 'transparent',
-                            color: '#9cc0ff',
-                            cursor: 'pointer',
-                            fontSize: 12,
-                          }}
-                        >
-                          {showAllHistory ? `▾ ${t('collapseList')}` : `▸ ${t('expandMore')}`}
-                        </button>
-                      </div>
                     )}
                     <div style={{ padding: '4px 12px 0 24px', fontSize: 11, color: '#555' }}>
                       {t('historyHint')}

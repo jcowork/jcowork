@@ -710,6 +710,8 @@ pub async fn ws_handler(
                         )).await;
 
                         // Use the exact same registry for model schemas and dispatch.
+                        let revoked = crate::router::projects::sharing::interruption(
+                            user_id.clone(), project.as_ref().map(|(id,_)| id.clone()));
                         let (mut turn_prompt, registry) = if let Some((id, client_conv)) = &project {
                             match state.project_turn(&user_id, id, client_conv).await {
                                 Ok(turn) => turn,
@@ -1151,7 +1153,7 @@ pub async fn ws_handler(
                             let mut sink = TaskSink { task: task_for_spawn.clone() };
                             let mut task_history = history_snapshot;
 
-                            let result: AgentTurnResult = agent_loop::run_turn(AgentTurnOptions {
+                            let run = agent_loop::run_turn(AgentTurnOptions {
                                 history: &mut task_history,
                                 tools: &tools,
                                 provider,
@@ -1169,7 +1171,15 @@ pub async fn ws_handler(
                                 user_id: &user_id_task,
                                 model: &model_task,
                                 log_writer: Some(log_writer_task),
-                            }).await;
+                            });
+                            let result: AgentTurnResult = tokio::select! {
+                                biased;
+                                _ = revoked => {
+                                    task_for_spawn.emit(serde_json::json!({"type":"error","message":"项目访问权限已变更，本轮已停止。"}).to_string());
+                                    return;
+                                }
+                                result = run => result
+                            };
 
                             // Fallback if run_turn didn't send a done event
                             if !result.completed && !use_cli {

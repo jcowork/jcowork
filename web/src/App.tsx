@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react';
 import Chat from './components/Chat';
 import Documents from './components/Documents';
 import Memory from './components/Memory';
@@ -22,7 +22,9 @@ import { I18nProvider, useT } from './i18n';
 import { API_BASE } from './config';
 import { mapAuthError as translateAuthError, type AuthErrorDetail } from './authErrors';
 import {
-  type Conversation,
+  activity,
+  subscribeChats,
+  chatStorageError,
   loadConversations,
   getActiveConvId,
   setActiveConvId,
@@ -186,9 +188,14 @@ function AppInner() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [activeConvId, setActiveConvIdState] = useState<string>('');
-  const [, setTick] = useState(0); // periodic re-render for 1h history threshold
+  const conversations = useSyncExternalStore(subscribeChats, () => loadConversations(activeUserId));
+  const storageFailed = useSyncExternalStore(subscribeChats, chatStorageError);
+  const [activeIds, setActiveIds] = useState<Record<string, string>>({});
+  const activeConvId = activeIds[activeUserId] ?? '';
+  const selectChat = useCallback((user: string, id: string) => {
+    setActiveConvId(user, id);
+    setActiveIds(old => ({ ...old, [user]: id }));
+  }, []);
   // Email is the default way in while SMS signup is hidden; email covers
   // register / login / forgot-password with a password, and the admin form
   // exists solely so a freshly seeded admin can reach the forced
@@ -222,14 +229,9 @@ function AppInner() {
   const [captchaBusy, setCaptchaBusy] = useState(false);
   // One-shot notice shown after signing in (e.g. the credentials email failed).
   const [postLoginNotice, setPostLoginNotice] = useState('');
-  const hiddenTimeRef = useRef(0);
-
-  // Per-account conversation storage (background accounts keep their convs here)
-  const accountConvsRef = useRef<Record<string, Conversation[]>>({});
-  // Per-account active conversation ID
-  const accountActiveConvRef = useRef<Record<string, string>>({});
-  // Accounts currently streaming a task
-  const [streamingAccounts, setStreamingAccounts] = useState<Set<string>>(new Set());
+  // Keep a streaming conversation mounted until its final answer is saved.
+  const [running, setRunning] = useState<Record<string, string[]>>({});
+  const streamingAccounts = new Set(Object.keys(running).filter(user => running[user].length));
   // Accounts with completed-but-unread tasks (set when background task finishes, cleared on switch)
   const [unreadAccounts, setUnreadAccounts] = useState<Set<string>>(new Set());
   // Public accounts visible to the active account (fetched with its token)
@@ -242,53 +244,24 @@ function AppInner() {
   // Localized backend error text; see authErrors.ts for the string matching.
   const mapAuthError = (raw: string, extra?: AuthErrorDetail) => translateAuthError(t, raw, extra);
 
-  // Sleep/wake recovery: when the page becomes visible again after being hidden
-  // for a while (e.g. laptop lid closed), reload to restore WebView rendering.
-  const handleVisibilityChange = useCallback(() => {
-    if (document.visibilityState === 'visible') {
-      const now = Date.now();
-      const elapsed = now - hiddenTimeRef.current;
-      // If was hidden for more than 30 seconds, force reload to fix WebKit rendering
-      if (hiddenTimeRef.current > 0 && elapsed > 30_000) {
-        window.location.reload();
-        return;
-      }
-      // Verify account state hasn't been cleared by the 401 interceptor
-      const current = loadAccounts();
-      if (current.length === 0 && accounts.length > 0) {
+  // Waking the webview must not reload the page or discard a live reply.
+  useEffect(() => {
+    const onWake = () => {
+      if (document.visibilityState === 'visible' && !loadAccounts().length && accounts.length) {
         setAccounts([]);
         setActiveUserId('');
       }
-    } else if (document.visibilityState === 'hidden') {
-      hiddenTimeRef.current = Date.now();
-    }
-  }, [accounts]);
+    };
+    document.addEventListener('visibilitychange', onWake);
+    return () => document.removeEventListener('visibilitychange', onWake);
+  }, [accounts.length]);
 
   useEffect(() => {
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [handleVisibilityChange]);
-
-  // Load conversations when active account changes; create one if none exists
-  useEffect(() => {
-    if (!activeAccount) return;
-    // Always reload from localStorage (the Chat's persistence useEffect keeps it fresh)
-    const convs = loadConversations(activeAccount.userId);
-    // Prefer the saved active conv ID from the ref (set during switch), fallback to localStorage
-    const refConvId = accountActiveConvRef.current[activeAccount.userId];
-    const savedId = refConvId || getActiveConvId(activeAccount.userId);
-    if (convs.length > 0 && savedId && convs.some((c) => c.id === savedId)) {
-      setConversations(convs);
-      setActiveConvIdState(savedId);
-    } else if (convs.length > 0) {
-      setConversations(convs);
-      setActiveConvIdState(convs[0].id);
-    } else {
-      const res = createConversation(activeAccount.userId);
-      setConversations(res.convs);
-      setActiveConvIdState(res.id);
-    }
-  }, [activeAccount?.userId]);
+    if (!activeUserId || activeConvId) return;
+    const saved = getActiveConvId(activeUserId);
+    const recent = conversations.reduce((a, c) => !a || activity(c) > activity(a) ? c : a, conversations[0]);
+    selectChat(activeUserId, saved || recent?.id || createConversation());
+  }, [activeUserId, activeConvId, conversations, selectChat]);
 
   // Fetch public accounts for the active account's token. They show up in
   // the contacts list and can be @mentioned in chat. Signed-out visitors get
@@ -326,12 +299,6 @@ function AppInner() {
     return () => { cancelled = true; };
   }, [activeToken]);
 
-  // Re-evaluate the 1h history threshold every minute
-  useEffect(() => {
-    const iv = window.setInterval(() => setTick((v) => v + 1), 60_000);
-    return () => window.clearInterval(iv);
-  }, []);
-
   const switchToChatView = () => {
     setShowSettings(false); setShowSchedule(false); setShowMemory(false);
     setShowProjects(false); setShowSkills(false); setShowDocuments(false); setShowRsi(false);
@@ -364,37 +331,26 @@ function AppInner() {
     }
   };
 
-  const handleNewChat = useCallback(() => {
+  const handleNewChat = () => {
     if (!activeAccount) return;
-    // Reuse the active conversation if it's still empty
-    const active = conversations.find((c) => c.id === activeConvId);
-    if (active && active.messages.length === 0) {
-      switchToChatView();
-      return;
+    if (!activeConvId || activeConvId.startsWith('p_') || conversations.some(c => c.id === activeConvId)) {
+      selectChat(activeUserId, createConversation());
     }
-    const res = createConversation(activeAccount.userId);
-    setConversations(res.convs);
-    setActiveConvIdState(res.id);
     switchToChatView();
-  }, [activeAccount, conversations, activeConvId]);
+  };
 
-  const handleSelectConversation = useCallback((id: string) => {
+  const handleSelectConversation = (id: string) => {
     if (!activeAccount) return;
-    setActiveConvId(activeAccount.userId, id);
-    setActiveConvIdState(id);
+    selectChat(activeUserId, id);
     switchToChatView();
-  }, [activeAccount]);
+  };
 
-  const handleDeleteConversation = useCallback((id: string) => {
+  const handleDeleteConversation = (id: string) => {
     if (!activeAccount) return;
-    const convs = deleteConversation(activeAccount.userId, id);
-    setConversations(convs);
-    if (activeConvId === id) {
-      const res = createConversation(activeAccount.userId);
-      setConversations(res.convs);
-      setActiveConvIdState(res.id);
-    }
-  }, [activeAccount, activeConvId]);
+    deleteConversation(activeUserId, id);
+    setRunning(old => ({ ...old, [activeUserId]: (old[activeUserId] ?? []).filter(x => x !== id) }));
+    if (activeConvId === id) selectChat(activeUserId, createConversation());
+  };
 
   /// POST a JSON body and hand back the parsed response.
   /// A non-JSON body yields `{}` rather than throwing, so callers only ever
@@ -811,8 +767,8 @@ function AppInner() {
     const remaining = removeAccount(activeAccount.userId);
     setAccounts(remaining);
     // Clean up refs for removed account
-    delete accountConvsRef.current[activeAccount.userId];
-    delete accountActiveConvRef.current[activeAccount.userId];
+    setActiveIds(old => ({ ...old, [activeAccount.userId]: '' }));
+    setRunning(old => ({ ...old, [activeAccount.userId]: [] }));
     if (remaining.length > 0) {
       const nextId = remaining[0].userId;
       setActiveUserId(nextId);
@@ -841,14 +797,8 @@ function AppInner() {
     }
   }, [accounts]);
 
-  // Switch active account: save current convs to ref, load target's
   const handleSwitchAccount = useCallback((userId: string) => {
     if (userId === activeUserId) return;
-    // Save current account's conv state
-    if (activeAccount) {
-      accountConvsRef.current[activeAccount.userId] = conversations;
-      accountActiveConvRef.current[activeAccount.userId] = activeConvId;
-    }
     setActiveUserId(userId);
     setActiveAccount(userId);
     // Clear unread marker for the account we just switched to
@@ -865,7 +815,7 @@ function AppInner() {
     setViewingPublicUser(null);
     setShowAdminUsers(false);
     setMobileChatOpen(false);
-  }, [activeUserId, activeAccount, conversations, activeConvId]);
+  }, [activeUserId]);
 
   const handleAddAccount = useCallback(() => {
     setAddingAccount(true);
@@ -929,8 +879,8 @@ function AppInner() {
     if (account) forgetDevice(account.token);
     const remaining = removeAccount(userId);
     setAccounts(remaining);
-    delete accountConvsRef.current[userId];
-    delete accountActiveConvRef.current[userId];
+    setActiveIds(old => ({ ...old, [userId]: '' }));
+    setRunning(old => ({ ...old, [userId]: [] }));
     if (remaining.length === 0) {
       clearActiveAccount();
     }
@@ -947,42 +897,15 @@ function AppInner() {
     }
   }, [activeUserId]);
 
-  // Handle onConversationsSync from any Chat (including background ones).
-  // Active account: update state directly. Background accounts: store in ref.
-  // Also reload from localStorage on switch-back to capture any
-  // persistence-layer updates the Chat wrote while hidden.
-  const handleConversationsSync = useCallback((userId: string, convs: Conversation[]) => {
-    accountConvsRef.current[userId] = convs;
-    if (userId === activeUserId) {
-      setConversations(convs);
-    }
-  }, [activeUserId]);
-
-  // Handle streaming state changes from each Chat component
-  const handleStreamingChange = useCallback((userId: string, isStreaming: boolean) => {
-    setStreamingAccounts((prev) => {
-      const has = prev.has(userId);
-      if (isStreaming && !has) {
-        const next = new Set(prev);
-        next.add(userId);
-        return next;
-      }
-      if (!isStreaming && has) {
-        const next = new Set(prev);
-        next.delete(userId);
-        // Task just finished on a background account → mark unread
-        if (userId !== activeUserId) {
-          setUnreadAccounts((u) => {
-            if (u.has(userId)) return u;
-            const nu = new Set(u);
-            nu.add(userId);
-            return nu;
-          });
-        }
-        return next;
-      }
-      return prev;
+  const handleStreamingChange = useCallback((user: string, id: string, started: boolean) => {
+    setRunning(old => {
+      const ids = old[user] ?? [];
+      if (ids.includes(id) === started) return old;
+      return { ...old, [user]: started ? [...ids, id] : ids.filter(x => x !== id) };
     });
+    if (!started && user !== activeUserId) {
+      setUnreadAccounts(old => new Set(old).add(user));
+    }
   }, [activeUserId]);
 
   // Signed-out visitors land on the public AI头条: public accounts' task
@@ -1537,32 +1460,35 @@ function AppInner() {
         </div>
         {/* Content area */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto' }}>
-          {/* Render one Chat per account, all mounted. Only active is visible.
-              This keeps WS connections alive so background tasks continue streaming. */}
-          {accounts.map((acct) => {
-            const isActive = acct.userId === activeUserId;
-            const acctConvId = isActive ? activeConvId : (accountActiveConvRef.current[acct.userId] ?? '');
-            if (!acctConvId) return null;
-            return (
-              <div key={acct.userId} style={{ display: (isActive && chatVisible) ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0 }}>
-                <Chat
-                  key={acctConvId}
-                  onProjectChange={(project, draft) => {
-                    const next = createConversation(acct.userId, project);
-                    if (draft) sessionStorage.setItem('chatDraft:' + next.id, draft);
-                    setConversations(next.convs);
-                    setActiveConvIdState(next.id);
-                  }}
-                  userId={acct.userId}
-                  token={acct.token}
-                  conversationId={acctConvId}
-                  onConversationsSync={handleConversationsSync}
-                  onStreamingChange={handleStreamingChange}
-                  visible={isActive && chatVisible}
-                  accountActive={isActive}
-                />
-              </div>
-            );
+          {storageFailed && <div role="alert" style={{ padding: 10, background: '#583a1f' }}>
+            {t('chatStorageError')}
+          </div>}
+          {accounts.flatMap(acct => {
+            const user = acct.userId;
+            const current = activeIds[user];
+            const ids = new Set(running[user] ?? []);
+            if (current) ids.add(current);
+            return Array.from(ids, id => {
+              const selected = user === activeUserId && id === current;
+              const visible = selected && chatVisible;
+              return (
+                <div key={user + ':' + id} style={{ display: visible ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0 }}>
+                  <Chat
+                    onProjectChange={(project, draft) => {
+                      const next = createConversation(project);
+                      if (draft) sessionStorage.setItem('chatDraft:' + next, draft);
+                      selectChat(user, next);
+                    }}
+                    userId={user}
+                    token={acct.token}
+                    conversationId={id}
+                    onStreamingChange={handleStreamingChange}
+                    visible={visible}
+                    accountActive={selected}
+                  />
+                </div>
+              );
+            });
           })}
           {/* PC home: the same AI头条 stream as the phone tab root */}
           {desktopFeedView && activeAccount && (

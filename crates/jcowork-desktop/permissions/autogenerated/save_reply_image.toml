@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-reply-image"
+description = "Enables the save_reply_image command without any pre-configured scope."
+commands.allow = ["save_reply_image"]
+
+[[permission]]
+identifier = "deny-save-reply-image"
+description = "Denies the save_reply_image command without any pre-configured scope."
+commands.deny = ["save_reply_image"]

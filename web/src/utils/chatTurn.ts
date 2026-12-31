@@ -39,14 +39,21 @@ export function updateReply(messages: Message[], update: Update): Message[] {
   return result;
 }
 
+// Keep in-progress text visible after a disconnect, but don't tell the
+// gateway a partial answer is complete: that would suppress task replay.
+export function snapshotMessages(messages: Message[]): Message[] {
+  return messages.filter(m => m.role !== 'system').map(m =>
+    m.streaming ? { ...m, streaming: false, incomplete: true } : m);
+}
+
 // Converted images still belong in model history. Other process details are UI-only.
 export function contextMessages(messages: Message[]): Message[] {
   return messages.flatMap(m => {
-    if (!m.events) return [m];
+    if (!m.events) return m.incomplete ? [] : [m];
     const images = m.events.flatMap(e => e.type === 'image'
       ? [{ role: 'assistant' as const, kind: 'image_html', content: e.content, timestamp: m.timestamp }]
       : []);
-    return [...images, m];
+    return m.incomplete ? images : [...images, m];
   });
 }
 
@@ -56,6 +63,7 @@ export function resumeReply(messages: Message[], timestamp: number): Message[] {
   const lastUser = messages.findLastIndex(m => m.role === 'user');
   if (lastUser < 0) return messages;
   const tail = messages.slice(lastUser + 1);
+  if (tail.some(m => m.role === 'assistant' && !m.kind && !m.incomplete && !m.streaming && m.content)) return messages;
   const reply = beginReply(timestamp);
   reply.events = tail.flatMap(m => m.kind === 'image_html'
     ? [{ type: 'image' as const, content: m.content }]

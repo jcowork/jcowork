@@ -1,0 +1,7 @@
+{
+  "identifier": "reply-image",
+  "description": "Save a task chat reply to Downloads",
+  "windows": ["main"],
+  "remote": { "urls": ["http://localhost:3000"] },
+  "permissions": ["allow-save-reply-image"]
+}

@@ -153,7 +153,17 @@ impl Tool for Documents {
         let user = &ctx.user_id;
         let bases = projects::chat_bases(&self.state, user, &self.project).await?;
         ensure!(!bases.is_empty(), "请先在项目中关联知识库");
-        let lib = Library::new(&self.state, user);
+        let owner = self
+            .state
+            .user_store
+            .project_owner(user, &self.project)
+            .await?;
+        ensure!(
+            owner.id == *user || matches!(action, "list" | "search" | "read"),
+            "仅项目创建者 {} 可编辑知识库",
+            owner.username
+        );
+        let lib = Library::new(&self.state, &owner.id);
         if matches!(action, "list" | "search") {
             let store = FileStore::new(lib.root());
             let mut hits = vec![];
@@ -268,6 +278,56 @@ impl Tool for Documents {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct Browse {
+    base: String,
+    file: Option<String>,
+}
+
+// Return plain text only. Never issue a general workspace URL or grant the
+// caller the creator's file tools, even for previewing a single document.
+pub(crate) async fn browse(
+    State(state): State<AppState>,
+    Extension(u): Extension<AuthUser>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<Browse>,
+) -> Api<Value> {
+    let owner = state
+        .user_store
+        .project_owner(&u.user_id, &id)
+        .await
+        .map_err(error)?;
+    let lib = Library::new(&state, &owner.id);
+    let lock = lib.lock();
+    let _library = lock.lock().await;
+    let _guard = projects::project_guard(&owner.id).await;
+    let bases = projects::chat_bases(&state, &u.user_id, &id)
+        .await
+        .map_err(error)?;
+    if !bases.contains(&q.base) {
+        return Err(projects::sharing::forbidden("未关联此知识库"));
+    }
+    valid(&q.base).map_err(error)?;
+    let dir = format!("{ROOT}/{}", q.base);
+    if let Some(file) = q.file {
+        let path = format!("{dir}/{file}");
+        scope(&path, &bases).map_err(error)?;
+        let body = read(&lib, &path).await.map_err(error)?;
+        return Ok(Json(json!({"text":body})));
+    }
+    checked(&lib, &dir, false).await.map_err(error)?;
+    let files = FileStore::new(lib.root())
+        .list_dir_recursive(&dir)
+        .await
+        .map_err(error)?;
+    Ok(Json(json!(
+        files
+            .into_iter()
+            .filter(|f| scope(&format!("{dir}/{f}"), &bases).is_ok())
+            .collect::<Vec<_>>()
+    )))
+}
+
+#[derive(Deserialize)]
 pub(crate) struct Session {
     conv: String,
 }
@@ -295,6 +355,14 @@ pub(crate) async fn decide(
     axum::extract::Path(p): axum::extract::Path<String>,
     Json(q): Json<Decision>,
 ) -> Api<Value> {
+    let owner = state
+        .user_store
+        .project_owner(&u.user_id, &p)
+        .await
+        .map_err(error)?;
+    if owner.id != u.user_id {
+        return Err(projects::sharing::forbidden("仅项目创建者可审批文档"));
+    }
     let lib = Library::new(&state, &u.user_id);
     let lock = lib.lock();
     let _guard = lock.lock().await;

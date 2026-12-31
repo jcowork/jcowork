@@ -15,12 +15,9 @@ import remarkGfm from 'remark-gfm';
 import { useT } from '../i18n';
 import { WS_BASE } from '../config';
 import { loadAccounts, getActiveAccount, type AuthState } from '../accountStore';
-import {
-  type Message,
-  loadConversations,
-  updateConvMessages,
-  touchConversation,
-} from '../chatStore';
+import type { Message } from '../chatStore';
+import { restoreContext, savedMessages, useChatPersistence } from '../utils/useChatPersistence';
+import { snapshotMessages } from '../utils/chatTurn';
 import { parseSegments } from '../utils/genUi';
 import { useChatEngine } from './ChatEngine';
 import ProjectScope from './ProjectScope';
@@ -39,11 +36,6 @@ function pickAccount(): AuthState | null {
   if (accounts.length === 0) return null;
   const active = getActiveAccount();
   return accounts.find((a) => a.userId === active) ?? accounts[0];
-}
-
-function loadMessages(userId: string, convId: string): Message[] {
-  const conv = loadConversations(userId).find((c) => c.id === convId);
-  return (conv?.messages ?? []).filter((m) => !m.streaming && m.role !== 'system');
 }
 
 // Assistant body: markdown renders inline; interactive a2ui cards degrade to
@@ -147,7 +139,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
   const isTauri = !!tauri();
   const userId = account?.userId ?? '';
   const token = account?.token ?? '';
-  const [messages, setMessages] = useState<Message[]>(() => userId ? loadMessages(userId, convId) : []);
+  const [messages, setMessages] = useState<Message[]>(() => userId ? savedMessages(userId, convId) : []);
   const [input, setInput] = useState(initialInput);
   const [connected, setConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -169,15 +161,14 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
     ws.onopen = () => {
       if (wsRef.current !== ws) { ws.close(); return; }
       setConnected(true);
-      const hist = loadMessages(userId, convId)
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-        .map((m) => ({ role: m.role, content: m.content, kind: m.kind }));
-      if (hist.length > 0) ws.send(JSON.stringify({ type: 'load_history', history: hist }));
+      const saved = savedMessages(userId, convId);
+      if (saved.length) restoreContext(ws, saved);
     };
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
       setConnected(false);
       setStreaming(false);
+      setMessages(prev => prev.some(m => m.streaming) ? snapshotMessages(prev) : prev);
       retryRef.current = window.setTimeout(connect, 3000);
     };
     ws.onmessage = (event) => {
@@ -236,12 +227,7 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
     };
   }, [connect]);
 
-  // Persist finalized turns into the shared conversation store (the quick
-  // chat then also shows up in the main window's history list).
-  useEffect(() => {
-    if (!userId || streaming) return;
-    updateConvMessages(userId, convId, messages.filter((m) => !m.streaming && m.role !== 'system'));
-  }, [messages, streaming, userId, convId]);
+  useChatPersistence(userId, convId, messages, setMessages, wsRef);
 
   // Stick to the latest content.
   useEffect(() => {
@@ -287,8 +273,6 @@ function QuickSession({ account, project, convId, expanded, setExpanded, offset,
     const msg: Message = { role: 'user', content, timestamp: Date.now() };
     setMessages((prev) => [...prev, msg]);
     setStreaming(true);
-    updateConvMessages(userId, convId, [...messages.filter(m => !m.streaming && m.role !== 'system'), msg]);
-    touchConversation(userId, convId);
     let model: string | undefined;
     try {
       const saved = localStorage.getItem(`jcowork_model_${userId}`);

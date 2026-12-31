@@ -1,17 +1,13 @@
+import SaveReplyImage from './SaveReplyImage';
 import TurnProcess from './TurnProcess';
-import { beginReply, contextMessages, resumeReply, updateReply } from '../utils/chatTurn';
+import { beginReply, contextMessages, resumeReply, snapshotMessages, updateReply } from '../utils/chatTurn';
 import { Fragment, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useT } from '../i18n';
 import { WS_BASE } from '../config';
-import {
-  type Message,
-  type Conversation,
-  loadConversations,
-  updateConvMessages,
-  touchConversation,
-} from '../chatStore';
+import { type Message, deleteConversation } from '../chatStore';
+import { restoreContext, savedMessages, useChatPersistence } from '../utils/useChatPersistence';
 import { loadAccounts } from '../accountStore';
 import { useIsNarrow } from '../utils/useIsNarrow';
 import { useChatEngine } from './ChatEngine';
@@ -43,9 +39,8 @@ interface ChatProps {
   userId: string;
   token: string;
   conversationId: string;
-  onConversationsSync?: (userId: string, convs: Conversation[]) => void;
   /** Notifies parent when this Chat's streaming state changes (for background task indicators). */
-  onStreamingChange?: (userId: string, isStreaming: boolean) => void;
+  onStreamingChange?: (userId: string, conversationId: string, isStreaming: boolean) => void;
   /** False while another tab is active — Chat stays mounted but hidden,
   *  so running tasks keep streaming in the background. */
   visible?: boolean;
@@ -154,12 +149,6 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function loadMessages(userId: string, conversationId: string): Message[] {
-  const conv = loadConversations(userId).find((c) => c.id === conversationId);
-  // Filter out streaming messages from previous sessions
-  return (conv?.messages ?? []).filter((m) => !m.streaming);
-}
-
 // Assistant message body: markdown segments render normally; ```a2ui blocks
 // render as native interactive cards (declarative protocol — the model never
 // supplies HTML/JS). Parsing is memoized per content so streaming deltas only
@@ -192,9 +181,9 @@ function AssistantBody({ content, streaming, createdAt, busy, onEvent, onReplay 
   );
 }
 
-export default function Chat({ userId, token, conversationId, onProjectChange, onConversationsSync, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
+export default function Chat({ userId, token, conversationId, onProjectChange, onStreamingChange, visible = true, accountActive = true }: ChatProps) {
   const t = useT();
-  const [messages, setMessages] = useState<Message[]>(() => loadMessages(userId, conversationId));
+  const [messages, setMessages] = useState<Message[]>(() => savedMessages(userId, conversationId));
   const project = conversationId.startsWith('p_') ? conversationId.split('_')[1] : '';
   const [input, setInput] = useState(() => sessionStorage.getItem('chatDraft:' + conversationId) || '');
   useEffect(() => { sessionStorage.removeItem('chatDraft:' + conversationId); }, [conversationId]);
@@ -241,7 +230,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   // Background tasks delegated to the daemon for this conversation.
   const [tasks, setTasks] = useState<BackgroundTask[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
-  const mountedRef = useRef(true);
+  const retryRef = useRef<number | undefined>(undefined);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // --- Tab-switch preservation (App keeps Chat mounted but hidden) ---
   const scrollRef = useRef<HTMLDivElement>(null);   // messages scroll container
@@ -305,33 +294,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   useEffect(() => {
     if (!accountActive && voiceOpen) setVoiceOpen(false);
   }, [accountActive, voiceOpen]);
-  // Mirror of the latest messages for closures that run after hang-up
-  const messagesRef = useRef<Message[]>(messages);
-
-  // Reset conversation-scoped state when switching to a different conversation
-  // (clicking "+" for a new task chat, or picking a history item). The Chat
-  // instance stays mounted per account, so a `conversationId` prop change must
-  // explicitly reload messages — otherwise the previous conversation keeps
-  // rendering and its messages leak into the new conversation through the
-  // persistence effect below. Uses React's "adjust state during render" pattern
-  // so the reload happens before effects run (no stale writes, no remount).
-  const [loadedConvId, setLoadedConvId] = useState(conversationId);
-  if (loadedConvId !== conversationId) {
-    setLoadedConvId(conversationId);
-    setMessages(loadMessages(userId, conversationId));
-    setInput('');
-    setStatusMsg('');
-    setSelectedDocs([]);
-    setSelectedImages([]);
-    setStreaming(false);
-    setShowDocPicker(false);
-    setShowUrlInput(false);
-    setUrlInput('');
-    setVoiceOpen(false);
-    setTasks([]);
-    broadcasterRef.current?.cancel();
-    lastSpokenRef.current = '';
-  }
+  const messagesRef = useChatPersistence(userId, conversationId, messages, setMessages, wsRef);
 
   // ── Background task protocol (daemon) ──
   // Text WS and voice WS both forward task events; upserts are idempotent
@@ -420,15 +383,10 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) { ws.close(); return; }
       setConnected(true);
-      // Restore conversation context: send persisted messages to the backend so
-      // the model inherits the historical topic when continuing a chat.
-      const hist = contextMessages(loadMessages(userId, conversationId))
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-        .map((m) => ({ role: m.role, content: m.content, kind: m.kind }));
-      if (hist.length > 0) {
-        ws.send(JSON.stringify({ type: 'load_history', history: hist }));
-      }
+      const saved = savedMessages(userId, conversationId);
+      if (saved.length) restoreContext(ws, saved);
       // Rehydrate background task cards (the server also pushes task_list
       // after load_history; duplicate lists are idempotent).
       ws.send(JSON.stringify({ type: 'task_list' }));
@@ -442,10 +400,8 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       // if the task is still running server-side, the reconnect will send
       // `task_resume` which re-enables the streaming state.
       setStreaming(false);
-      setMessages(prev => updateReply(prev, { type: 'interrupted' }));
-      if (mountedRef.current) {
-        setTimeout(connect, 3000);
-      }
+      setMessages(prev => prev.some(m => m.streaming) ? snapshotMessages(prev) : prev);
+      retryRef.current = window.setTimeout(connect, 3000);
     };
     ws.onmessage = (event) => {
       if (wsRef.current !== ws) return;
@@ -537,11 +493,12 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   }, [userId, token, conversationId, applyTaskEvent]);
 
   useEffect(() => {
-    mountedRef.current = true;
     connect();
     return () => {
-      mountedRef.current = false;
-      wsRef.current?.close();
+      window.clearTimeout(retryRef.current);
+      const stale = wsRef.current;
+      wsRef.current = null;
+      stale?.close();
       broadcasterRef.current?.cancel();
     };
   }, [connect]);
@@ -573,9 +530,12 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   }, [token]);
 
   // Notify parent when streaming state changes (for background task indicators)
+  const reportedStreaming = useRef(false);
   useEffect(() => {
-    onStreamingChange?.(userId, streaming);
-  }, [userId, streaming]);
+    if (reportedStreaming.current === streaming) return;
+    reportedStreaming.current = streaming;
+    onStreamingChange?.(userId, conversationId, streaming);
+  }, [userId, conversationId, streaming, onStreamingChange]);
 
   // Voice availability: gate the mic button on the server-side configuration
   useEffect(() => {
@@ -634,19 +594,10 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Persist messages into the conversation store when they change
-  useEffect(() => {
-    messagesRef.current = messages;
-    // Preserve completed image conversions even while the reply is in flight.
-    const toSave = messages
-      .flatMap(m => m.streaming && m.events ? contextMessages([m]) : [m])
-      .filter(m => !m.streaming && m.role !== 'system');
-    updateConvMessages(userId, conversationId, toSave);
-  }, [userId, conversationId, messages]);
-
   const clearHistory = () => {
     setMessages([]);
-    updateConvMessages(userId, conversationId, []);
+    deleteConversation(userId, conversationId);
+    if (wsRef.current?.readyState === WebSocket.OPEN) restoreContext(wsRef.current, []);
   };
 
   const playAlarm = () => {
@@ -761,7 +712,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
       const msg: Message = { role: 'user', content: evt.content, timestamp: Date.now() };
       setMessages((prev) => [...prev, msg, beginReply(msg.timestamp)]);
       setStreaming(true);
-      onConversationsSync?.(userId, touchConversation(userId, conversationId));
     }
     // Action turns must run on the model the user chats with (same source
     // as sendMessage); value/context events never start a turn.
@@ -818,7 +768,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
   // persistence effect and conversation title/history rules apply unchanged.
   const handleVoiceUser = (text: string) => {
     setMessages((prev) => [...prev, { role: 'user', content: text, timestamp: Date.now() } as Message]);
-    onConversationsSync?.(userId, touchConversation(userId, conversationId));
   };
 
   const handleVoiceDelta = (content: string) => {
@@ -889,11 +838,6 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
     };
     setMessages((prev) => [...prev, msg, beginReply(msg.timestamp)]);
     setStreaming(true);
-
-    // Record the user input (drives title + 1h history rule)
-    const updated = [...messages, msg].filter((m) => !m.streaming && m.role !== 'system');
-    onConversationsSync?.(userId, updateConvMessages(userId, conversationId, updated));
-    onConversationsSync?.(userId, touchConversation(userId, conversationId));
 
     // Read model from localStorage (set by Settings page)
     let model: string | undefined;
@@ -1186,6 +1130,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
             {msg.events && <TurnProcess events={msg.events} running={!!msg.streaming}
               draft={msg.streaming ? msg.content : ''} />}
             {(!msg.events || (!msg.streaming && !!msg.content)) && <div
+              data-reply={msg.role === 'assistant' || undefined}
               style={{
                 marginBottom: 12,
                 padding: isUser ? '8px 12px' : '12px 16px',
@@ -1205,7 +1150,7 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
                 position: 'relative',
               }}
             >
-              <div style={{ userSelect: 'text', WebkitUserSelect: 'text' }}>
+              <div data-reply-body style={{ userSelect: 'text', WebkitUserSelect: 'text' }}>
                 {msg.images && msg.images.length > 0 && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: msg.content ? 6 : 0 }}>
                     {msg.images.map((img, j) => (
@@ -1269,6 +1214,10 @@ export default function Chat({ userId, token, conversationId, onProjectChange, o
                   className="msg-copy-btn"
                 >
                   <DownloadButton text={msg.content} />
+                  {msg.role === 'assistant' && <SaveReplyImage notify={message => {
+                    setStatusMsg(message);
+                    window.setTimeout(() => setStatusMsg(current => current === message ? '' : current), 4500);
+                  }} />}
                   <CopyButton text={msg.content} />
                 </div>
               )}

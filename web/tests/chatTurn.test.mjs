@@ -46,3 +46,15 @@ test('replay replaces partial events while preserving images and task notices', 
   const replay = resumeReply([...messages, notice], 2);
   assert.deepEqual(replay, [user, { ...beginReply(2), events: [{ type: 'image', content: 'html' }] }, notice]);
 });
+
+test('disconnect snapshots remain visible but allow replay without duplicating the answer', async () => {
+  const { snapshotMessages } = await import('../src/utils/chatTurn.ts');
+  const partial = snapshotMessages(run({ type: 'delta', content: 'partial' }));
+  assert.equal(partial[1].content, 'partial');
+  assert.equal(partial[1].streaming, false);
+  assert.deepEqual(contextMessages(partial), [user]);
+  const replay = resumeReply(partial, 2);
+  const done = updateReply(updateReply(replay, { type: 'delta', content: 'complete' }), { type: 'done' });
+  assert.deepEqual(contextMessages(done).map(m => m.content), ['question', 'complete']);
+  assert.equal(resumeReply(done, 3), done);
+});

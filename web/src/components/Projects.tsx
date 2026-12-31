@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ProjectDirectory, type Contact } from './ProjectDirectory';
 import KnowledgeBases from './KnowledgeBases';
 import { buildDocUrl, openStandaloneDoc } from '../utils/docUrl';
+import ProjectSharing, { type Sharing } from './ProjectSharing';
+import { useProjectUpdates } from './useProjectUpdates';
 import './Projects.css';
 
 const states = { todo: '待开始', doing: '进行中', blocked: '受阻', review: '待验收', closed: '已关闭' };
@@ -28,7 +30,7 @@ type Task = {
 };
 type Log = { at: number; actor: string; task: string; text: string };
 type Details = { name: string; goal: string; start: string; due: string };
-type Project = Details & {
+type Project = Details & Sharing & {
   notification?: 'sent' | 'pending';
   id: string;
   rev: number;
@@ -39,9 +41,10 @@ type Project = Details & {
   tasks: Task[];
   history: Log[];
 };
-type Summary = Pick<Project, 'name' | 'id' | 'rev' | 'archived' | 'due'> & { total: number; closed: number };
+type Summary = Pick<Project, 'creator' | 'name' | 'id' | 'rev' | 'archived'>;
 type Modal =
-  | '新建项目'
+  | '共享项目'
+  | '文档预览'
   | '项目设置'
   | '任务详情'
   | '新增任务'
@@ -150,20 +153,244 @@ function Timeline({ tasks, edit }: { tasks: Task[]; edit: (t: Task) => void }) {
   );
 }
 
-export default function Projects({
-  token,
-  userId,
-  username,
-}: {
-  token: string;
-  userId: string;
-  username: string;
+async function api(token: string, path: string, body?: unknown, signal?: AbortSignal) {
+  const headers = { Authorization: 'Bearer ' + token };
+  const res = await fetch(
+    '/api/' + path,
+    body
+      ? {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      : { headers, signal },
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data === null) throw new Error(data?.error || '请求失败 ' + res.status);
+  return data;
+}
+
+function ProjectForm({ initial, onSave, onArchive }: {
+  initial?: Details;
+  onSave: (details: Details) => void;
+  onArchive?: () => void;
 }) {
+  const { name, goal, start, due } = initial ?? empty;
+  const [details, setDetails] = useState({ name, goal, start, due });
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(details);
+      }}
+    >
+      <label>
+        项目名称
+        <input
+          autoFocus
+          required
+          maxLength={100}
+          value={details.name}
+          onChange={(e) => setDetails({ ...details, name: e.target.value })}
+        />
+      </label>
+      <label>
+        目标与验收标准
+        <textarea
+          rows={4}
+          value={details.goal}
+          onChange={(e) => setDetails({ ...details, goal: e.target.value })}
+        />
+      </label>
+      <div className="pj-grid">
+        <label>
+          开始日期
+          <input
+            type="date"
+            value={details.start}
+            onChange={(e) => setDetails({ ...details, start: e.target.value })}
+          />
+        </label>
+        <label>
+          计划完成
+          <input
+            type="date"
+            value={details.due}
+            onChange={(e) => setDetails({ ...details, due: e.target.value })}
+          />
+        </label>
+      </div>
+      <div className="pj-line">
+        {onArchive && (
+          <button
+            type="button"
+            onClick={() => {
+              if (confirm('归档后项目将转为只读，可随时恢复。')) onArchive();
+            }}
+          >
+            归档项目
+          </button>
+        )}
+        <button className="primary" disabled={!details.name.trim()}>
+          {!initial ? '创建项目' : '保存设置'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+type Props = { token: string; userId: string; username: string };
+
+function ProjectFilter({ list, selected, onChange }: {
+  list: Summary[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const menu = useRef<HTMLDetailsElement>(null);
+  const [query, setQuery] = useState('');
+  useEffect(() => {
+    function dismiss(e: Event) {
+      if (menu.current && !menu.current.contains(e.target as Node)) menu.current.open = false;
+    }
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+    };
+  }, []);
+  const rows = list.filter(x => (x.name + ' ' + x.creator).toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <details className="pj-filter" ref={menu} onToggle={e => {
+      if (!e.currentTarget.open) setQuery('');
+    }} onKeyDown={e => {
+      if (e.key === 'Escape' && menu.current) {
+        menu.current.open = false;
+        menu.current.querySelector('summary')?.focus();
+      }
+    }}>
+      <summary aria-label="项目筛选">
+        {selected.length ? '已选 ' + selected.length + ' 个项目' : '全部项目 · ' + list.length}
+      </summary>
+      <div className="pj-filter-menu">
+        <div className="pj-line">
+          <b>项目筛选</b>
+          <button className="link" disabled={!selected.length} onClick={() => onChange([])}>清空筛选</button>
+        </div>
+        {list.length > 6 && <input type="search" value={query} placeholder="搜索项目或创建者"
+          onChange={e => setQuery(e.target.value)} />}
+        <div className="pj-filter-options">
+          {rows.map(row => (
+            <label key={row.id}>
+              <input type="checkbox" checked={selected.includes(row.id)} onChange={e => onChange(
+                e.target.checked ? [...selected, row.id] : selected.filter(id => id !== row.id)
+              )} />
+              <span>{row.archived && '[归档] '}{row.name}
+                {list.some(x => x.id !== row.id && x.name === row.name) && ' · ' + row.id.slice(-6)}
+              </span>
+              <small>{row.creator}</small>
+            </label>
+          ))}
+          {!rows.length && <small>无匹配项目</small>}
+        </div>
+      </div>
+    </details>
+  );
+}
+
+export default function Projects(props: Props) {
+  const { token } = props;
   const [list, setList] = useState<Summary[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [version, setVersion] = useState(0);
+  const latest = useRef(0);
+  const reload = useCallback(async () => {
+    const request = ++latest.current;
+    try {
+      const rows: Summary[] = await api(token, 'projects');
+      if (request !== latest.current) return;
+      // Preserve the position of each open board when another project is edited.
+      setList(previous => {
+        const order = new Map(previous.map((x, i) => [x.id, i]));
+        return [...rows].sort((a, b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1));
+      });
+      setSelected(ids => ids.filter(id => rows.some(x => x.id === id)));
+      setError('');
+    } catch (e) {
+      if (request === latest.current) setError(String(e));
+    } finally {
+      if (request === latest.current) setLoading(false);
+    }
+  }, [token]);
+  useProjectUpdates(token, true, reload);
+  useEffect(() => {
+    const timer = setTimeout(reload, 0);
+    return () => clearTimeout(timer);
+  }, [reload]);
+
+  async function create(details: Details) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await api(token, 'projects', { action: 'create', data: details });
+      setCreating(false);
+      await reload();
+    } catch (e) { setCreateError(String(e)); }
+    finally { setSaving(false); }
+  }
+
+  function newProject() { setCreateError(''); setCreating(true); }
+  const shown = selected.length ? list.filter(row => selected.includes(row.id)) : list;
+  return (
+    <div className="pj">
+      <div className="pj-line pj-head">
+        <div className="pj-row">
+          <h2>项目</h2>
+          {!!list.length && <ProjectFilter list={list} selected={selected} onChange={setSelected} />}
+        </div>
+        <div className="pj-row">
+          <button disabled={loading} onClick={() => { setVersion(n => n + 1); void reload(); }}>刷新</button>
+          <button onClick={newProject}>＋ 新建项目</button>
+        </div>
+      </div>
+      {error && <div role="alert">{error}</div>}
+      {loading ? <div className="pj-blank">加载中…</div> : !list.length && !error && (
+        <div className="pj-blank">
+          <h2>创建你的第一个项目</h2>
+          <p>规划里程碑和任务，关联知识库，再从飞书添加协作成员。</p>
+          <button className="primary" onClick={newProject}>新建项目</button>
+        </div>
+      )}
+      {shown.map(row => <ProjectBoard key={row.id} {...props} row={row} version={version} reload={reload} />)}
+      {creating && (
+        <div className="pj-mask" onKeyDown={e => { if (!saving && e.key === 'Escape') setCreating(false); }}>
+          <div className="pj-dialog" role="dialog" aria-modal="true" aria-label="新建项目">
+            <div className="pj-line pj-heading">
+              <h2>新建项目</h2>
+              <button disabled={saving} aria-label="关闭" onClick={() => setCreating(false)}>×</button>
+            </div>
+            {createError && <div role="alert">{createError}</div>}
+            <fieldset disabled={saving}><ProjectForm onSave={create} /></fieldset>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProjectBoard({ token, userId, username, row, version, reload }: Props & {
+  row: Summary;
+  version: number;
+  reload: () => Promise<void>;
+}) {
   const [p, setProject] = useState<Project | null>(null);
   const [tab, setTab] = useState<Tab>('看板');
   const [modal, setModal] = useState<Modal | null>(null);
-  const [details, setDetails] = useState(empty);
   const [task, setTask] = useState(blank);
   const [reportGroup, setReportGroup] = useState('');
   const [person, setPerson] = useState<Contact | null>(null);
@@ -173,32 +400,16 @@ export default function Projects({
   const [stage, setStage] = useState('');
   const [priority, setPriority] = useState('');
   const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [bases, setBases] = useState<string[]>([]);
   const [docs, setDocs] = useState<string[]>([]);
+  const [loadedVersion, setLoadedVersion] = useState(-1);
+  const [preview, setPreview] = useState({ name: '', text: '' });
   const [folder, setFolder] = useState('');
   const [page, setPage] = useState(1);
   const [cardLimit, setCardLimit] = useState(60);
-  const seq = useRef(0);
-  const storageKey = 'jcowork_project_' + userId;
-  const headers = { Authorization: 'Bearer ' + token };
-  async function api(path: string, body?: unknown) {
-    const res = await fetch(
-      '/api/' + path,
-      body
-        ? {
-            method: 'POST',
-            headers: { ...headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          }
-        : { headers },
-    );
-    const data = await res.json().catch(() => null);
-    if (!res.ok || data === null) throw new Error(data?.error || '请求失败 ' + res.status);
-    return data;
-  }
   function clearFilters() {
     setSearch('');
     setFilter('');
@@ -213,68 +424,42 @@ export default function Projects({
     setNote('');
     setModal(m);
   }
-  function select(next: Project | null) {
-    setProject(next);
-    setFolder('');
-    setDocs([]);
-    clearFilters();
-    setTab('看板');
-    open(null);
-    if (next) localStorage.setItem(storageKey, next.id);
-  }
-  async function load(id?: string) {
-    const n = ++seq.current;
-    setBusy(true);
-    setError('');
-    try {
-      const rows: Summary[] = await api('projects');
-      const target =
-        rows.find((x) => x.id === (id || localStorage.getItem(storageKey))) ??
-        rows.find((x) => !x.archived) ??
-        rows[0];
-      const next = target ? await api('projects/' + target.id) : null;
-      if (n === seq.current) {
-        setList(rows);
-        select(next);
-      }
-    } catch (e) {
-      if (n === seq.current) setError(String(e));
-    } finally {
-      if (n === seq.current) setBusy(false);
-    }
-  }
   useEffect(() => {
-    const timer = setTimeout(() => void load(), 0);
-    return () => {
-      clearTimeout(timer);
-    };
-    // Reload only when the account changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, userId]);
+    if (busy || (p && row.rev <= p.rev && loadedVersion === version)) return;
+    if (modal && modal !== '共享项目' && modal !== '文档预览') return;
+    const controller = new AbortController();
+    api(token, 'projects/' + row.id, undefined, controller.signal).then((next: Project) => {
+      if (controller.signal.aborted) return;
+      setProject(next);
+      setLoadedVersion(version);
+      setError('');
+      if (folder && (!next.bases.includes(folder) || next.archived)) {
+        setDocs([]); setFolder(''); setPreview({ name: '', text: '' }); setModal(null);
+      }
+    }).catch(e => { if (!controller.signal.aborted) setError(String(e)); });
+    return () => controller.abort();
+  }, [token, row.id, row.rev, p, version, loadedVersion, busy, modal, folder]);
+
   async function change(action: string, data: unknown = {}) {
-    if (busy) return;
+    if (busy || !p) return;
     setBusy(true);
     setError('');
     try {
-      const next: Project = await api('projects', {
+      const next: Project = await api(token, 'projects', {
         action,
-        id: action === 'create' ? '' : p?.id,
-        rev: action === 'create' ? 0 : p?.rev,
+        id: p.id,
+        rev: p.rev,
         data,
       });
-      if (action === 'create') select(next);
-      else setProject(next);
+      if (action === 'leave' || action === 'delete') {
+        open(null);
+        setProject(null);
+        await reload();
+        return;
+      }
+      setProject(next);
+      void reload();
       if (action === 'task') setPage(1);
-      const summary: Summary = {
-        id: next.id,
-        name: next.name,
-        rev: next.rev,
-        due: next.due,
-        archived: next.archived,
-        total: next.tasks.length,
-        closed: next.tasks.filter((t) => t.status === 'closed').length,
-      };
-      setList((old) => [summary, ...old.filter((x) => x.id !== next.id)]);
       open(null);
       if (action === 'unlinkBase') {
         setFolder('');
@@ -324,14 +509,12 @@ export default function Projects({
   const archived = p?.archived;
   const dirtyTask = !!note || JSON.stringify(task) !== JSON.stringify(byId.get(task.id));
   const active = !!p && !archived;
+  const creator = p?.role === 'owner';
+  const manage = active && creator;
   const draft = modal === '新增任务' || modal === '任务详情';
   function edit(t: Task) {
     setTask(t);
     open(t.id ? '任务详情' : '新增任务');
-  }
-  function create() {
-    setDetails(empty);
-    open('新建项目');
   }
   function assign(t: Task) {
     setTask(t);
@@ -379,7 +562,7 @@ export default function Projects({
   }
   async function getBases() {
     try {
-      const data = await api('knowledge');
+      const data = await api(token, 'knowledge');
       setBases(data.items.map((x: { name: string }) => x.name));
     } catch (e) {
       setError(String(e));
@@ -391,13 +574,28 @@ export default function Projects({
     setDocs([]);
     setFolder(name);
     try {
-      const data = await api('workspace/files-recursive?path=' + encodeURIComponent('知识库/' + name));
+      const data = !creator ? await api(token, 'projects/' + p?.id + '/documents?base=' + encodeURIComponent(name))
+        : await api(token, 'workspace/files-recursive?path=' + encodeURIComponent('知识库/' + name));
       setDocs(data.filter((x: string) => !/(^|\/)media\/[^/]+\.(jpg|gif|webp|bmp|png)$/i.test(x)));
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
     }
+  }
+  async function previewDoc(file: string) {
+    if (!p) return;
+    if (creator) {
+      openStandaloneDoc(buildDocUrl(userId, username, '知识库/' + folder + '/' + file, false));
+      return;
+    }
+    setBusy(true);
+    try {
+      const data = await api(token, 'projects/' + p.id + '/documents?' + new URLSearchParams({ base: folder, file }));
+      setPreview({ name: file, text: data.text });
+      open('文档预览');
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
   }
   function exportCsv() {
     const rows = [
@@ -452,60 +650,17 @@ export default function Projects({
   }
   const userName = (t: Task) => names.get(t.owner) || '待分配';
   const percent = progress(tasks);
-  const controls = (
-    <div className="pj-row">
-      <button disabled={busy} onClick={() => void load(p?.id)}>
-        刷新
-      </button>
-      <button onClick={create} disabled={busy}>
-        ＋ 新建项目
-      </button>
-    </div>
-  );
   const problem = error && (
     <div role="alert">
       {error}
-      {error.includes('刷新') && <button onClick={() => void load(p?.id)}>重新加载</button>}
+      <button onClick={() => { open(null); setLoadedVersion(n => n - 1); reload(); }}>重新加载</button>
     </div>
   );
   return (
-    <div className="pj">
-      <div className="pj-line pj-head">
-        <div className="pj-row">
-          <h2>项目</h2>
-          {list.length > 0 && (
-            <select
-              aria-label="切换项目"
-              value={p?.id || ''}
-              disabled={busy}
-              onChange={(e) => void load(e.target.value)}
-            >
-              {list.map((s) => (
-                <option value={s.id} key={s.id}>
-                  {s.archived ? '[归档] ' : ''}
-                  {s.name} · {s.closed}/{s.total}
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
-        {controls}
-      </div>
+    <article className="pj-project" aria-label={row.name}>
       {!modal && problem}
       {!p ? (
-        <div className="pj-blank">
-          {busy ? (
-            '加载中…'
-          ) : (
-            <>
-              <h2>创建你的第一个项目</h2>
-              <p>规划里程碑和任务，关联知识库，再从飞书添加协作成员。</p>
-              <button className="primary" onClick={create}>
-                新建项目
-              </button>
-            </>
-          )}
-        </div>
+        <p className="pj-muted">{row.name}{!error && ' · 加载中…'}</p>
       ) : (
         <>
           <section className="pj-overview">
@@ -514,6 +669,7 @@ export default function Projects({
                 <h2>
                   {p.name} {archived && <small>已归档</small>}
                 </h2>
+                <p className="pj-muted">创建者 {p.creator} · {p.sharedCount} 位协作者{!creator && ' · 我是协作者'}</p>
                 {p.goal && <p>{p.goal}</p>}
                 <small>
                   {p.start || '未设开始日'} — {p.due || '未设截止日'} · {members.length} 位成员 ·{' '}
@@ -521,19 +677,29 @@ export default function Projects({
                 </small>
               </div>
               <div className="pj-row">
+                {creator ? <button onClick={() => open('共享项目')}>共享</button> :
+                  <button disabled={busy} onClick={() => {
+                    if (confirm('退出「' + p.name + '」后需创建者重新邀请才能访问。确认退出？')) void change('leave');
+                  }}>退出共享</button>}
                 {archived ? (
-                  <button onClick={() => void change('restore')}>恢复项目</button>
+                  creator && <>
+                    <button onClick={() => void change('restore')}>恢复项目</button>
+                    <button className="danger" onClick={() => {
+                      const name = prompt('项目将从所有人的列表永久删除。输入项目全名「' + p.name + '」确认。');
+                      if (name === p.name) void change('delete', { name });
+                      else if (name !== null) setError('项目名称不匹配，未删除。');
+                    }}>删除项目</button>
+                  </>
                 ) : (
                   <>
                     <button
                       onClick={() => {
-                        setDetails({ name: p.name, start: p.start, due: p.due, goal: p.goal });
                         open('项目设置');
                       }}
                     >
                       项目设置
                     </button>
-                    {groups.length > 0 && <button onClick={() => message()}>发送周报</button>}
+                    {manage && groups.length > 0 && <button onClick={() => message()}>发送周报</button>}
                     <button
                       className="primary"
                       onClick={() => edit({ ...blank, stage, owner: owner === 'none' ? '' : owner })}
@@ -656,7 +822,7 @@ export default function Projects({
                         onDragOver={(e) => e.preventDefault()}
                         onDrop={(e) => {
                           e.preventDefault();
-                          const t = byId.get(e.dataTransfer.getData('text/plain'));
+                          const t = byId.get(e.dataTransfer.getData('application/x-jcowork-task-' + row.id));
                           if (t) shift(t, s);
                         }}
                       >
@@ -672,7 +838,7 @@ export default function Projects({
                             className="pj-card"
                             key={t.id}
                             draggable={!archived}
-                            onDragStart={(e) => e.dataTransfer.setData('text/plain', t.id)}
+                            onDragStart={(e) => e.dataTransfer.setData('application/x-jcowork-task-' + row.id, t.id)}
                             onClick={() => edit(t)}
                           >
                             <div className="pj-line">
@@ -760,7 +926,7 @@ export default function Projects({
                             <td>
                               {t.remote ? (
                                 '已委派'
-                              ) : active && t.owner && t.status !== 'closed' ? (
+                              ) : manage && t.owner && t.status !== 'closed' ? (
                                 <button onClick={() => assign(t)}>委派</button>
                               ) : (
                                 '—'
@@ -792,14 +958,14 @@ export default function Projects({
               <div className="pj-panel">
                 <div className="pj-line">
                   <h3>飞书工作群 · {groups.length}</h3>
-                  {active && <button onClick={() => open('绑定工作群')}>＋ 绑定工作群</button>}
+                  {manage && <button onClick={() => open('绑定工作群')}>＋ 绑定工作群</button>}
                 </div>
-                <p className="pj-muted">绑定时默认添加群成员。后续可手动同步新增成员，解除关联不会移除项目成员。</p>
+                <p className="pj-muted">{creator ? '绑定时默认添加群成员，解除关联不会移除项目成员。' : '仅项目创建者可管理飞书工作群。'}</p>
                 {groups.map(g => (
                   <div className="pj-line pj-member" key={g.id}>
                     <b>{g.name}</b>
                     <small>…{g.id.slice(-6)}</small>
-                    {active && (
+                    {manage && (
                       <div className="pj-row">
                         <button disabled={busy} onClick={() => void change('syncGroup', { id: g.id })}>同步群成员</button>
                         <button disabled={busy} onClick={() => {
@@ -813,14 +979,14 @@ export default function Projects({
               <div className="pj-panel">
                 <div className="pj-line">
                   <h3>项目成员 · {members.length}</h3>
-                  {active && (
+                  {manage && (
                     <button className="primary" onClick={() => open('添加成员')}>
                       ＋ 添加成员
                     </button>
                   )}
                 </div>
                 <p className="pj-muted">
-                  角色用于项目分工。成员在飞书接收委派，项目工作区和知识库仍由当前账号管理。
+                  {creator ? '项目成员用于任务分工，不会自动获得项目访问权限。' : '仅项目创建者可管理成员和角色。'}
                 </p>
                 {members.map((m) => {
                   const mine = tasks.filter((t) => t.owner === m.id && t.status !== 'closed');
@@ -841,7 +1007,7 @@ export default function Projects({
                       <span className={mine.some(late) ? 'danger' : ''}>
                         {mine.filter(late).length} 项延期
                       </span>
-                      {active && (
+                      {manage && (
                         <div className="pj-row">
                           <button
                             onClick={() => {
@@ -870,7 +1036,7 @@ export default function Projects({
             <div className="pj-panel">
               <div className="pj-line">
                 <h3>项目知识库 · {p.bases.length}</h3>
-                {active && (
+                {manage && (
                   <button
                     className="primary"
                     onClick={() => {
@@ -883,14 +1049,14 @@ export default function Projects({
                 )}
               </div>
               <p className="pj-muted">
-                引用本地文档中的知识库，自动使用同步后的最新文件。解除关联不会删除文件。
+                {creator ? '协作者可只读访问已关联的知识库。解除关联不会删除文件。' : '仅项目创建者可管理知识库。你可以预览文档或在项目对话中提问。'}
               </p>
               {p.bases.map((name) => (
                 <div key={name} className="pj-line pj-member">
-                  <button className="link" onClick={() => void browse(name)}>
+                  <button className="link" disabled={busy || archived} onClick={() => void browse(name)}>
                     ▸ {name}
                   </button>
-                  {active && <button onClick={() => void change('unlinkBase', { name })}>解除关联</button>}
+                  {manage && <button onClick={() => void change('unlinkBase', { name })}>解除关联</button>}
                 </div>
               ))}
               {folder && (
@@ -902,9 +1068,7 @@ export default function Projects({
                     <button
                       className="pj-wide"
                       key={x}
-                      onClick={() =>
-                        openStandaloneDoc(buildDocUrl(userId, username, '知识库/' + folder + '/' + x, false))
-                      }
+                      onClick={() => void previewDoc(x)}
                     >
                       {x}
                     </button>
@@ -939,67 +1103,13 @@ export default function Projects({
               </button>
             </div>
             {problem}
+            {p && row.rev > p.rev && !error && <div role="alert">项目有新改动，请先保留输入内容，关闭窗口后会自动更新。</div>}
             <fieldset disabled={busy}>
-              {(modal === '新建项目' || modal === '项目设置') && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void change(modal === '新建项目' ? 'create' : 'edit', details);
-                  }}
-                >
-                  <label>
-                    项目名称
-                    <input
-                      autoFocus
-                      required
-                      maxLength={100}
-                      value={details.name}
-                      onChange={(e) => setDetails({ ...details, name: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    目标与验收标准
-                    <textarea
-                      rows={4}
-                      value={details.goal}
-                      onChange={(e) => setDetails({ ...details, goal: e.target.value })}
-                    />
-                  </label>
-                  <div className="pj-grid">
-                    <label>
-                      开始日期
-                      <input
-                        type="date"
-                        value={details.start}
-                        onChange={(e) => setDetails({ ...details, start: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      计划完成
-                      <input
-                        type="date"
-                        value={details.due}
-                        onChange={(e) => setDetails({ ...details, due: e.target.value })}
-                      />
-                    </label>
-                  </div>
-                  <div className="pj-line">
-                    {modal === '项目设置' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (confirm('归档后项目将转为只读，可随时恢复。')) void change('archive');
-                        }}
-                      >
-                        归档项目
-                      </button>
-                    )}
-                    <button className="primary" disabled={!details.name.trim()}>
-                      {modal === '新建项目' ? '创建项目' : '保存设置'}
-                    </button>
-                  </div>
-                </form>
-              )}
+              {modal === '共享项目' && creator && p && <ProjectSharing project={p} token={token} change={change} />}
+              {modal === '文档预览' && <><h3>{preview.name}</h3><pre className="pj-preview">{preview.text}</pre></>}
+              {modal === '项目设置' && p && <ProjectForm initial={p}
+                onSave={values => void change('edit', values)}
+                onArchive={creator ? () => void change('archive') : undefined} />}
               {draft && (
                 <>
                   <form
@@ -1048,12 +1158,12 @@ export default function Projects({
                           阶段
                           <input
                             aria-label="阶段"
-                            list="pj-stages"
+                            list={'pj-stages-' + row.id}
                             placeholder="如：方案设计"
                             value={task.stage}
                             onChange={(e) => patch({ stage: e.target.value })}
                           />
-                          <datalist id="pj-stages">
+                          <datalist id={'pj-stages-' + row.id}>
                             {stages.map((s) => (
                               <option key={s}>{s}</option>
                             ))}
@@ -1207,7 +1317,10 @@ export default function Projects({
                   </form>
                   {task.id && (
                     <>
-                      {active && (
+                      {active && !task.remote && <button className="danger" onClick={() => {
+                        if (confirm('删除「' + task.title + '」？')) void change('deleteTask', { id: task.id });
+                      }}>删除任务</button>}
+                      {manage && (
                         <div className="pj-row">
                           {task.remote ? (
                             <button disabled={dirtyTask} onClick={() => void change('sync', { id: task.id })}>
@@ -1288,7 +1401,7 @@ export default function Projects({
                     <summary>管理知识库 · 上传、飞书导入或删除</summary>
                     <KnowledgeBases token={token} onDeleted={(name) => {
                       void getBases();
-                      if (p?.bases.includes(name)) void load(p.id);
+                      if (p?.bases.includes(name)) { open(null); setLoadedVersion(n => n - 1); reload(); }
                     }} />
                   </details>
                 </>
@@ -1339,6 +1452,6 @@ export default function Projects({
           </div>
         </div>
       )}
-    </div>
+    </article>
   );
 }

@@ -504,6 +504,7 @@ async fn main() {
     // one click away. A real quit is available from the quick panel.
     let tauri_app = match tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            save_reply_image,
             open_in_browser,
             get_web_access_url,
             open_doc_window,
@@ -572,6 +573,30 @@ async fn main() {
 
     info!("Jcowork Desktop stopped");
 }
+
+/// Accept PNG bytes only. The webview cannot supply a destination or overwrite a file.
+#[tauri::command]
+async fn save_reply_image(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    use tauri::ipc::InvokeBody;
+    let png = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        // Tauri's postMessage fallback serializes Uint8Array as a JSON array.
+        InvokeBody::Json(value) if value.is_array() => value.as_array().unwrap().iter()
+            .map(|byte| byte.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("Invalid byte"))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("Expected PNG bytes".into()),
+    };
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || reply_image::save(&dir, &png))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+mod reply_image;
 
 /// Open a URL in the system's default browser.
 #[tauri::command]

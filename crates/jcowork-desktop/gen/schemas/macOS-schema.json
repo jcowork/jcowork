@@ -201,6 +201,12 @@
           "markdownDescription": "Enables the quit_app command without any pre-configured scope."
         },
         {
+          "description": "Enables the save_reply_image command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-reply-image",
+          "markdownDescription": "Enables the save_reply_image command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_quick_expanded command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-quick-expanded",
@@ -241,6 +247,12 @@
           "type": "string",
           "const": "deny-quit-app",
           "markdownDescription": "Denies the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_reply_image command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-reply-image",
+          "markdownDescription": "Denies the save_reply_image command without any pre-configured scope."
         },
         {
           "description": "Denies the set_quick_expanded command without any pre-configured scope.",

@@ -6026,3 +6026,250 @@ async fn project_chat_followup_and_confirmation() {
     assert_eq!(board["tasks"][0]["priority"], "P0");
     assert_eq!(board["tasks"][0]["due"], "2027-01-02");
 }
+
+#[tokio::test]
+async fn project_sharing_permissions_and_revocation() {
+    let mut app = TestApp::new().await;
+    let (owner, token) = app.provision_user().await;
+    let (alice, at) = app.provision_user().await;
+    let (bob, bt) = app.provision_user().await;
+    let (_, outsider) = app.provision_user().await;
+    app.token = Some(token.clone());
+    let url = "/api/projects";
+    let p = json_body(
+        app.make_request(
+            "POST",
+            url,
+            Some(json!({"action":"create","data":{"name":"共享开发"}})),
+        )
+        .await,
+    )
+    .await;
+    let id = p["id"].as_str().unwrap();
+    let path = format!("{url}/{id}");
+    let cmd = |action: &str, rev: i64, data: serde_json::Value| {
+        Some(json!({"action":action,"rev":rev,"id":id,"data":data}))
+    };
+    let get = |who, path| app.make_request_with_token(Some(who), "GET", path, None);
+    let post = |who, data| app.make_request_with_token(Some(who), "POST", url, data);
+    let candidates = format!("{path}/candidates?q={alice}");
+    assert_eq!(
+        json_body(get(&token, &candidates).await).await[0]["id"],
+        alice
+    );
+    for base in ["公开资料", "私人资料"] {
+        let folder = std::path::Path::new(&app.data_dir)
+            .join(&owner)
+            .join("workspace/知识库")
+            .join(base);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("note.md"), base).unwrap();
+    }
+    assert!(
+        post(&token, cmd("base", 1, json!({"name":"公开资料"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        !post(&token, cmd("share", 2, json!({"users":[alice,"missing"]})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(!get(&at, &path).await.status().is_success());
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut updates, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws/projects?token={at}"))
+            .await
+            .unwrap();
+    let shared = json_body(post(&token, cmd("share", 2, json!({"users":[alice,bob]}))).await).await;
+    let refresh = tokio::time::timeout(std::time::Duration::from_secs(2), updates.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(refresh.to_text().unwrap(), "refresh");
+    assert_eq!(shared["sharedCount"], 2, "{shared}");
+    assert_eq!(shared["role"], "owner");
+    assert!(!get(&outsider, &path).await.status().is_success());
+    assert_eq!(
+        json_body(get(&at, url).await).await[0]["role"],
+        "collaborator"
+    );
+    assert!(
+        json_body(get(&bt, &path).await)
+            .await
+            .get("collaborators")
+            .is_none()
+    );
+    assert_eq!(get(&at, &candidates).await.status(), StatusCode::FORBIDDEN);
+    for action in [
+        "member",
+        "removeMember",
+        "group",
+        "syncGroup",
+        "unlinkGroup",
+        "base",
+        "unlinkBase",
+        "share",
+        "unshare",
+        "archive",
+        "restore",
+        "delete",
+        "delegate",
+        "report",
+        "remind",
+        "sync",
+    ] {
+        assert_eq!(
+            post(&at, cmd(action, 3, json!({"user":bob,"users":[bob]})))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+    }
+    let ctx = jcowork_tools::base::ToolContext {
+        user_id: alice.clone(),
+        workspace_root: String::new(),
+        source_root: None,
+        mentioned_public_users: vec![],
+        model: None,
+    };
+    let docs = app
+        .state
+        .project_tools(id.into(), "c".into())
+        .get("project_documents")
+        .unwrap();
+    let doc = |action: &str, base: &str| {
+        json!({"action":action,"path":format!("知识库/{base}/note.md"),"content":"x"}).to_string()
+    };
+    assert!(
+        docs.execute(&doc("read", "公开资料"), &ctx)
+            .await
+            .unwrap()
+            .contains("公开资料")
+    );
+    assert!(docs.execute(&doc("read", "私人资料"), &ctx).await.is_err());
+    for action in ["save", "delete", "create", "replace", "append"] {
+        assert!(docs.execute(&doc(action, "公开资料"), &ctx).await.is_err());
+    }
+    let preview =
+        format!("{path}/documents?base=%E5%85%AC%E5%BC%80%E8%B5%84%E6%96%99&file=note.md");
+    assert_eq!(
+        json_body(get(&at, &preview).await).await["text"],
+        "公开资料"
+    );
+    let tool = app
+        .state
+        .project_task_tool("Alice", Some(id), "添加待办测试共享", &[]);
+    tool.execute(
+        r#"{"action":"create","changes":{"title":"测试共享"}}"#,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let updated = json_body(get(&token, &path).await).await;
+    assert_eq!(updated["tasks"][0]["title"], "测试共享");
+    assert_eq!(updated["history"][3]["actor"], "Alice");
+    assert_eq!(
+        post(&bt, cmd("note", 3, json!({"note":"过期"})))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        post(&bt, cmd("edit", 4, json!({"name":"新名称"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        post(&bt, cmd("note", 5, json!({"note":"进展"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        post(&token, cmd("unshare", 6, json!({"user":alice})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/ws?token={at}&project={id}&conv=test"
+        ))
+        .await
+        .is_err()
+    );
+    server.abort();
+    assert!(!get(&at, &preview).await.status().is_success());
+    assert!(docs.execute(&doc("read", "公开资料"), &ctx).await.is_err());
+    assert!(tool.execute(r#"{"action":"list"}"#, &ctx).await.is_err());
+    assert!(
+        !post(&at, cmd("edit", 7, json!({"name":"拒绝"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(json_body(get(&at, url).await).await, json!([]));
+    assert!(
+        post(&bt, cmd("leave", 7, json!({"user":owner})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(!get(&bt, &path).await.status().is_success());
+    assert_eq!(json_body(get(&token, &path).await).await["sharedCount"], 0);
+    let task_id = &updated["tasks"][0]["id"];
+    assert!(
+        post(&token, cmd("deleteTask", 8, json!({"id":task_id})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        post(&token, cmd("share", 9, json!({"users":[alice]})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        post(&token, cmd("archive", 10, json!({})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        !post(&at, cmd("edit", 11, json!({"name":"无效"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        !post(&token, cmd("delete", 11, json!({"name":"错误"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        post(&token, cmd("delete", 11, json!({"name":"新名称"})))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(
+        app.state
+            .user_store
+            .project_collaborators(&owner, id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
