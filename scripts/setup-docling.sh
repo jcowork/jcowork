@@ -41,13 +41,26 @@ if [ -f "${MARKER}" ]; then
 fi
 
 # Detect system Python (prefer newer versions for dependency compatibility).
+if [[ "$(uname -s)" == Darwin ]]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH:$HOME/.local/bin:$HOME/.jcowork/bootstrap/bin"
+fi
 detect_python() {
-    for cmd in python3.12 python3.13 python3.14 python3; do
-        if command -v "${cmd}" &>/dev/null; then
+    for cmd in python3.12 python3.13 python3.11 python3.10 python3.14 python3; do
+        if [[ -n "$cmd" ]] && "$cmd" -c 'import sys; sys.exit(sys.version_info < (3,10))' &>/dev/null; then
             echo "${cmd}"
             return
         fi
     done
+    # macOS Command Line Tools may only supply Python 3.9. Keep this
+    # fallback in the app's background job so setup cannot race the build.
+    if [[ "$(uname -s)" == Darwin ]] && ! command -v uv &>/dev/null; then
+        /usr/bin/python3 -m pip install --target "$HOME/.jcowork/bootstrap" uv >&2
+    fi
+    if command -v uv &>/dev/null; then
+        uv python install 3.12 >&2
+        uv python find 3.12
+        return
+    fi
     echo "ERROR: python3 not found. Install Python 3.10+ first." >&2
     exit 1
 }
