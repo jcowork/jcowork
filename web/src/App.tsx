@@ -1543,7 +1543,7 @@ function AppInner() {
           ) : showSettings && activeAccount ? (
             <Settings key={activeAccount.userId} onClose={() => setShowSettings(false)} userId={activeAccount.userId} token={activeAccount.token} />
           ) : showDocuments && activeAccount ? (
-            <Documents userId={activeAccount.userId} token={activeAccount.token} />
+            <Documents key={activeAccount.userId} userId={activeAccount.userId} token={activeAccount.token} />
           ) : showSchedule && activeAccount ? (
             <Schedule userId={activeAccount.userId} token={activeAccount.token} />
           ) : showMemory && activeAccount ? (

@@ -20,6 +20,7 @@ export default function ProjectScope({ engineSelector, engineStatus, project, to
   const [items, setItems] = useState<Draft[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [docUrl, setDocUrl] = useState('');
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const endpoint = '/api/projects/' + encodeURIComponent(project) + '/drafts';
@@ -63,9 +64,15 @@ export default function ProjectScope({ engineSelector, engineStatus, project, to
     setBusy(true);
     setError('');
     setNotice('');
+    setDocUrl('');
     try {
-      await request(endpoint, { conv, id: d.id, approve });
+      const result = await request(endpoint, { conv, id: d.id, approve });
       setItems(old => old.filter(x => x.id !== d.id));
+      if (approve && d.action === 'create_feishu') {
+        setDocUrl(result.url);
+        setNotice(result.warning || (result.paused ? '飞书文档已创建，恢复同步后可在本地查看。' : '飞书文档已创建，下次同步后可在本地查看。'));
+        return;
+      }
       const verb = !approve ? '已取消' : d.action === 'delete' ? '已删除' : d.remote ? '已保存并同步飞书' : '已保存';
       setNotice(verb + ' · ' + d.path);
     } catch (e) {
@@ -92,16 +99,16 @@ export default function ProjectScope({ engineSelector, engineStatus, project, to
       </select>
     </div>
     {engineStatus}
-    {notice && !streaming && <div role="status">{notice}</div>}
+    {notice && !streaming && <div role="status">{notice} {docUrl && <a href={docUrl} target="_blank" rel="noopener noreferrer">打开飞书文档</a>}</div>}
     {error && <div role="alert" style={{color:'#ffac90'}}>{error}</div>}
     <div style={{ maxHeight: '32vh', overflowY: 'auto' }}>
       {items.map(d => <div key={d.id} style={{ padding: 8, marginTop: 6, background: '#182639', borderRadius: 8 }}>
-        <strong>{d.action === 'delete' ? '永久删除本地文件' : d.remote ? '修改飞书原文' : d.action === 'create' ? '新建本地文档' : '修改本地文档'} · {d.path}</strong>
+        <strong>{d.action === 'delete' ? '永久删除本地文件' : d.action === 'create_feishu' ? '在知识库绑定的飞书位置新建文档' : d.remote ? '修改飞书原文' : d.action === 'create' ? '新建本地文档' : '修改本地文档'} · {d.path}</strong>
         {d.action !== 'delete' && <details><summary style={{ cursor: 'pointer' }}>查看保存内容</summary>
           <pre style={{ whiteSpace: 'pre-wrap' }}>{d.content}</pre></details>}
         <div style={{display:'flex',gap:8,marginTop:6}}>
           <button className="tech-icon-btn" disabled={streaming || busy} onClick={() => decide(d, true)}>
-            {d.action === 'delete' ? '确认删除' : d.remote ? '确认保存并同步飞书' : '确认保存'}
+            {d.action === 'delete' ? '确认删除' : d.action === 'create_feishu' ? '确认在飞书创建' : d.remote ? '确认保存并同步飞书' : '确认保存'}
           </button>
           <button className="tech-icon-btn" disabled={streaming || busy} onClick={() => decide(d, false)}>取消</button>
         </div>

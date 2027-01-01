@@ -7,6 +7,10 @@ import { loadAccounts } from '../accountStore';
 import { EditorWithFind } from './EditorWithFind';
 import { MarkdownPreview } from './MarkdownPreview';
 
+function isKnowledgePath(path: string) {
+  return path === '知识库' || path.startsWith('知识库/');
+}
+
 interface FileEntry {
   name: string;
   type: 'file' | 'dir';
@@ -20,6 +24,18 @@ interface TreeNode {
   expanded?: boolean;
   loading?: boolean;
 }
+
+// Collect all expanded directory paths from the tree
+const getExpandedPaths = (nodes: TreeNode[]): string[] => {
+  const paths: string[] = [];
+  for (const node of nodes) {
+    if (node.type === 'dir' && node.expanded) {
+      paths.push(node.path);
+      if (node.children) paths.push(...getExpandedPaths(node.children));
+    }
+  }
+  return paths;
+};
 
 interface DocumentsProps {
   userId: string;
@@ -141,8 +157,11 @@ export default function Documents({ userId, token }: DocumentsProps) {
   const [reindexMsg, setReindexMsg] = useState('');
   const [reindexErr, setReindexErr] = useState(false);
   // Paths of indexed documents currently marked public (owner's view)
+  const [accountPublic, setAccountPublic] = useState(false);
+  const publicRequest = useRef(0);
   const [publicPaths, setPublicPaths] = useState<Set<string>>(new Set());
   const [currentDir, setCurrentDir] = useState<string>('');
+  const inKnowledgeBase = isKnowledgePath(currentDir);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{ path: string; isDir: boolean; name: string } | null>(null);
   const [draggedPath, setDraggedPath] = useState<string | null>(null);
@@ -359,7 +378,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
   };
 
   const handleCreateFolder = async () => {
-    if (!newFolderName.trim()) return;
+    if (inKnowledgeBase || !newFolderName.trim()) return;
     setCreatingFolder(true);
     const folderPath = currentDir ? `${currentDir}/${newFolderName.trim()}` : newFolderName.trim();
     try {
@@ -383,7 +402,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (inKnowledgeBase || !files || files.length === 0) return;
     setUploading(true);
     setStatusMessage('');
     try {
@@ -452,32 +471,33 @@ export default function Documents({ userId, token }: DocumentsProps) {
     }
   };
 
-  // Folders/files have no public state of their own — only indexed documents
-  // can be public. The index list is fetched alongside the workspace tree to
-  // build the path -> is_public map used for the globe badges/toggles.
+  // The signed-in contacts endpoint excludes the current account.
   const refreshPublicMap = useCallback(async () => {
+    const version = ++publicRequest.current;
     try {
-      const res = await fetch('/api/workspace/index/list', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const paths = new Set<string>(
-          (data.documents || [])
-            .filter((d: { is_public?: boolean }) => d.is_public)
-            .map((d: { file_path: string }) => d.file_path),
-        );
-        setPublicPaths(paths);
-      }
+      const [accounts, index] = await Promise.all([
+        fetch('/api/public-feed/users', { cache: 'no-store' }),
+        fetch('/api/workspace/index/list', { headers: { Authorization: `Bearer ${token}` } }),
+      ]);
+      if (!index.ok) throw new Error('Document visibility unavailable');
+      const [users, data] = await Promise.all([accounts.ok ? accounts.json() : [], index.json()]);
+      if (version !== publicRequest.current) return;
+      const paths = new Set<string>(
+        data.documents.filter((d: { is_public?: boolean }) => d.is_public === true)
+          .map((d: { file_path: string }) => d.file_path),
+      );
+      setPublicPaths(paths);
+      setAccountPublic(Array.isArray(users) && users.some(u => u.user_id === userId));
     } catch {
-      // Non-fatal: badges/toggles simply reflect the last known state
+      if (version === publicRequest.current) setAccountPublic(false);
     }
-  }, [token]);
+  }, [token, userId]);
 
   // Toggle a document's public flag (owner side). The backend indexes the
   // file on demand if it has no index row yet.
   const togglePublic = async (filePath: string) => {
     const makePublicNow = !publicPaths.has(filePath);
+    if (makePublicNow && !accountPublic) return;
     try {
       const res = await fetch('/api/workspace/index/public', {
         method: 'PUT',
@@ -485,6 +505,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
         body: JSON.stringify({ path: filePath, is_public: makePublicNow }),
       });
       if (res.ok) {
+        publicRequest.current++;
         setPublicPaths(prev => {
           const next = new Set(prev);
           if (makePublicNow) next.add(filePath);
@@ -525,18 +546,6 @@ export default function Documents({ userId, token }: DocumentsProps) {
     setLoading(false);
     refreshPublicMap();
   }, [fetchDir, refreshPublicMap]);
-
-  // Collect all expanded directory paths from the tree
-  const getExpandedPaths = (nodes: TreeNode[]): string[] => {
-    const paths: string[] = [];
-    for (const node of nodes) {
-      if (node.type === 'dir' && node.expanded) {
-        paths.push(node.path);
-        if (node.children) paths.push(...getExpandedPaths(node.children));
-      }
-    }
-    return paths;
-  };
 
   // Reload root and re-expand previously expanded directories
   const reloadTree = useCallback(async () => {
@@ -579,7 +588,9 @@ export default function Documents({ userId, token }: DocumentsProps) {
   }, [loadRoot]);
 
   const toggleDir = async (nodePath: string) => {
-    setCurrentDir(nodePath);
+    const node = findNode(tree, nodePath);
+    if (isKnowledgePath(nodePath)) setShowNewFolder(false);
+    setCurrentDir(nodePath === '知识库' && node?.expanded ? '' : nodePath);
     setTree(prev => updateNode(prev, nodePath, (node) => {
       if (node.expanded) {
         return { ...node, expanded: false };
@@ -588,7 +599,6 @@ export default function Documents({ userId, token }: DocumentsProps) {
     }));
 
     // If expanding and children not loaded, fetch them
-    const node = findNode(tree, nodePath);
     if (node && !node.expanded && (!node.children || node.children.length === 0)) {
       const entries = await fetchDir(nodePath);
       // Filter out hidden files/dirs (starting with ".")
@@ -609,6 +619,10 @@ export default function Documents({ userId, token }: DocumentsProps) {
   };
 
   const openFile = async (filePath: string) => {
+    if (isKnowledgePath(filePath) || inKnowledgeBase) {
+      setCurrentDir(filePath.slice(0, Math.max(0, filePath.lastIndexOf('/'))));
+      setShowNewFolder(false);
+    }
     const ext = filePath.split('.').pop()?.toLowerCase();
     // New file: a leftover preview↔editor position never carries over.
     enterRatioRef.current = null;
@@ -701,7 +715,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
   };
 
   const downloadFile = async (filePath: string) => {
-    if (filePath.startsWith('知识库/') && filePath.endsWith('.md')) {
+    if (isKnowledgePath(filePath) && filePath.endsWith('.md')) {
       const res = await fetch(API_BASE + '/api/workspace/download?path=' + encodeURIComponent(filePath),
         { headers: { Authorization: 'Bearer ' + token } });
       if (res.ok) return downloadMarkdown(filePath, await res.text());
@@ -770,10 +784,16 @@ export default function Documents({ userId, token }: DocumentsProps) {
     URL.revokeObjectURL(url);
   };
 
+  const canOpenInNewTab = (path: string) =>
+    accountPublic && publicPaths.has(path) && /\.html$/i.test(path);
+
   const openInNewTab = (filePath: string) => {
-    const url = `${API_BASE}/api/workspace/download?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(token)}`;
+    if (!canOpenInNewTab(filePath)) return;
+    const url = `${API_BASE}/api/public-users/${encodeURIComponent(userId)}/documents/download?path=${encodeURIComponent(filePath)}`;
     // In Tauri WebView, use native command to open in system browser
-    const tauri = (window as any).__TAURI__;
+    const tauri = (window as Window & {
+      __TAURI__?: { core: { invoke: (cmd: string, args: { url: string }) => Promise<unknown> } };
+    }).__TAURI__;
     if (tauri) {
       // IPC calls can be rejected by the Tauri ACL (e.g. missing remote
       // capability) — surface the error instead of failing silently.
@@ -782,7 +802,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
         setStatusMessage(`Failed to open in browser: ${err}`);
       });
     } else {
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -811,6 +831,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
 
   const renderTree = (nodes: TreeNode[], depth: number = 0): React.ReactNode => {
     return nodes.map(node => {
+      const canManage = !isKnowledgePath(node.path);
       const isDragTarget = node.type === 'dir';
       const isDragOver = dragOverPath === node.path;
       const isBeingDragged = draggedPath === node.path;
@@ -889,8 +910,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
           <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {node.name}
           </span>
-          {/* Folder action buttons: new folder, upload, delete */}
-          {node.type === 'dir' && (
+          {canManage && node.type === 'dir' && (
             <>
               <span
                 className="tree-icon-btn"
@@ -918,17 +938,19 @@ export default function Documents({ userId, token }: DocumentsProps) {
             </>
           )}
           {/* Delete button */}
-          <span
-            style={{
-              opacity: 0, fontSize: 11, flexShrink: 0, cursor: 'pointer',
-              transition: 'opacity 0.15s', color: '#f85149',
-            }}
-            className="delete-btn"
-            onClick={(e) => { e.stopPropagation(); handleDelete(node.path, node.type === 'dir'); }}
-            title={t('delete')}
-          >
-            ✕
-          </span>
+          {canManage && (
+            <span
+              style={{
+                opacity: 0, fontSize: 11, flexShrink: 0, cursor: 'pointer',
+                transition: 'opacity 0.15s', color: '#f85149',
+              }}
+              className="delete-btn"
+              onClick={(e) => { e.stopPropagation(); handleDelete(node.path, node.type === 'dir'); }}
+              title={t('delete')}
+            >
+              ✕
+            </span>
+          )}
           {node.type === 'file' && (
             <span
               style={{ opacity: 0.4, fontSize: 11, flexShrink: 0 }}
@@ -939,7 +961,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
             </span>
           )}
           {/* Make-public action (hover, only while the file is not public) */}
-          {node.type === 'file' && !publicPaths.has(node.path) && (
+          {node.type === 'file' && accountPublic && !publicPaths.has(node.path) && (
             <span
               className="tree-icon-btn"
               style={{
@@ -962,7 +984,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
               🌐
             </span>
           )}
-          {node.type === 'file' && node.name.endsWith('.html') && (
+          {node.type === 'file' && canOpenInNewTab(node.path) && (
             <span
               style={{ opacity: 0.4, fontSize: 11, flexShrink: 0, marginLeft: 4 }}
               onClick={(e) => { e.stopPropagation(); openInNewTab(node.path); }}
@@ -1039,43 +1061,47 @@ export default function Documents({ userId, token }: DocumentsProps) {
         }}>
           <span style={{ fontWeight: 600, fontSize: 15 }}>{t('myDocuments')}</span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {!inKnowledgeBase && (
+              <>
+                <button
+                  onClick={() => { setCurrentDir(''); setShowNewFolder(true); setNewFolderName(''); }}
+                  title={t('newFolder')}
+                  aria-label={t('newFolder')}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: 4,
+                    border: '1px solid #555',
+                    background: 'transparent',
+                    color: '#aaa',
+                    cursor: 'pointer',
+                    fontSize: 13,
+                    lineHeight: 1,
+                  }}
+                >
+                  📁+
+                </button>
+                <button
+                  onClick={() => { setCurrentDir(''); fileInputRef.current?.click(); }}
+                  title={t('uploadHere')}
+                  aria-label={t('upload')}
+                  disabled={uploading}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: 4,
+                    border: '1px solid #555',
+                    background: 'transparent',
+                    color: uploading ? '#555' : '#aaa',
+                    cursor: uploading ? 'not-allowed' : 'pointer',
+                    fontSize: 13,
+                    lineHeight: 1,
+                  }}
+                >
+                  {uploading ? '⏳' : '⬆'}
+                </button>
+              </>
+            )}
             <button
-              onClick={() => { setCurrentDir(''); setShowNewFolder(true); setNewFolderName(''); }}
-              title={t('newFolder')}
-              aria-label={t('newFolder')}
-              style={{
-                padding: '3px 8px',
-                borderRadius: 4,
-                border: '1px solid #555',
-                background: 'transparent',
-                color: '#aaa',
-                cursor: 'pointer',
-                fontSize: 13,
-                lineHeight: 1,
-              }}
-            >
-              📁+
-            </button>
-            <button
-              onClick={() => { setCurrentDir(''); fileInputRef.current?.click(); }}
-              title={t('uploadHere')}
-              aria-label={t('upload')}
-              disabled={uploading}
-              style={{
-                padding: '3px 8px',
-                borderRadius: 4,
-                border: '1px solid #555',
-                background: 'transparent',
-                color: uploading ? '#555' : '#aaa',
-                cursor: uploading ? 'not-allowed' : 'pointer',
-                fontSize: 13,
-                lineHeight: 1,
-              }}
-            >
-              {uploading ? '⏳' : '⬆'}
-            </button>
-            <button
-              onClick={loadRoot}
+              onClick={() => { if (inKnowledgeBase) setCurrentDir(''); void loadRoot(); }}
               title={t('refresh')}
               aria-label={t('refresh')}
               style={{
@@ -1160,7 +1186,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
           </div>
         )}
         {/* New folder inline input */}
-        {showNewFolder && (
+        {showNewFolder && !inKnowledgeBase && (
           <div style={{
             padding: '8px 12px',
             borderBottom: '1px solid #333',
@@ -1235,23 +1261,25 @@ export default function Documents({ userId, token }: DocumentsProps) {
             <span style={{ fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               📂 {currentDir}
             </span>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                onClick={() => { setShowNewFolder(true); setNewFolderName(''); }}
-                title={t('newSubfolder')}
-                style={{ padding: '2px 6px', borderRadius: 3, border: '1px solid #444', background: 'transparent', color: '#888', cursor: 'pointer', fontSize: 10 }}
-              >
-                + {t('newFolder')}
-              </button>
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                disabled={uploading}
-                title={t('uploadHere')}
-                style={{ padding: '2px 6px', borderRadius: 3, border: '1px solid #444', background: 'transparent', color: uploading ? '#555' : '#888', cursor: uploading ? 'not-allowed' : 'pointer', fontSize: 10 }}
-              >
-                ⬆ {t('upload')}
-              </button>
-            </div>
+            {!inKnowledgeBase && (
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  onClick={() => { setShowNewFolder(true); setNewFolderName(''); }}
+                  title={t('newSubfolder')}
+                  style={{ padding: '2px 6px', borderRadius: 3, border: '1px solid #444', background: 'transparent', color: '#888', cursor: 'pointer', fontSize: 10 }}
+                >
+                  + {t('newFolder')}
+                </button>
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  title={t('uploadHere')}
+                  style={{ padding: '2px 6px', borderRadius: 3, border: '1px solid #444', background: 'transparent', color: uploading ? '#555' : '#888', cursor: uploading ? 'not-allowed' : 'pointer', fontSize: 10 }}
+                >
+                  ⬆ {t('upload')}
+                </button>
+              </div>
+            )}
           </div>
         )}
         <div style={{
@@ -1427,7 +1455,7 @@ export default function Documents({ userId, token }: DocumentsProps) {
                             {t('source')}
                           </button>
                         </div>
-                        {previewPath.endsWith('.html') && (
+                        {canOpenInNewTab(previewPath) && (
                           <button
                             onClick={() => openInNewTab(previewPath)}
                             style={{

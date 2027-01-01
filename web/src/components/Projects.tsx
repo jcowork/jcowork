@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ProjectDirectory, type Contact } from './ProjectDirectory';
-import KnowledgeBases from './KnowledgeBases';
+import KnowledgeBases, { AddKnowledgeFiles } from './KnowledgeBases';
 import { buildDocUrl, openStandaloneDoc } from '../utils/docUrl';
 import ProjectSharing, { type Sharing } from './ProjectSharing';
 import { useProjectUpdates } from './useProjectUpdates';
@@ -51,6 +51,7 @@ type Modal =
   | '添加成员'
   | '绑定工作群'
   | '关联知识库'
+  | '添加知识库内容'
   | '发送项目周报'
   | '提醒负责人'
   | '委派到飞书'
@@ -407,6 +408,7 @@ function ProjectBoard({ token, userId, username, row, version, reload }: Props &
   const [docs, setDocs] = useState<string[]>([]);
   const [loadedVersion, setLoadedVersion] = useState(-1);
   const [preview, setPreview] = useState({ name: '', text: '' });
+  const [uploadTarget, setUploadTarget] = useState('');
   const [folder, setFolder] = useState('');
   const [page, setPage] = useState(1);
   const [cardLimit, setCardLimit] = useState(60);
@@ -1056,7 +1058,10 @@ function ProjectBoard({ token, userId, username, row, version, reload }: Props &
                   <button className="link" disabled={busy || archived} onClick={() => void browse(name)}>
                     ▸ {name}
                   </button>
-                  {manage && <button onClick={() => void change('unlinkBase', { name })}>解除关联</button>}
+                  {manage && <div className="pj-row">
+                    <button disabled={busy} onClick={() => { setUploadTarget(name); open('添加知识库内容'); }}>添加</button>
+                    <button disabled={busy} onClick={() => void change('unlinkBase', { name })}>解除关联</button>
+                  </div>}
                 </div>
               ))}
               {folder && (
@@ -1376,6 +1381,10 @@ function ProjectBoard({ token, userId, username, row, version, reload }: Props &
                   </button>
                 </>
               )}
+              {modal === '添加知识库内容' && manage && <div className="kb">
+                <AddKnowledgeFiles token={token} target={uploadTarget} disabled={busy}
+                  onBusy={setBusy} onSaved={() => browse(uploadTarget)} />
+              </div>}
               {modal === '关联知识库' && (
                 <>
                   <div className="pj-line">

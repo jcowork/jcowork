@@ -1,4 +1,6 @@
 //! Per-user knowledge bases live in the workspace. Sync metadata stays outside it.
+mod create;
+mod sources;
 mod docx;
 mod skills;
 pub(crate) mod chat;
@@ -36,6 +38,10 @@ fn error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
 struct Source {
     kind: String,
     token: String,
+    #[serde(default)]
+    additional: Vec<sources::Binding>,
+    #[serde(default)]
+    objects: HashSet<String>,
     paused: bool,
     last: Option<i64>,
     #[serde(default)]
@@ -185,7 +191,7 @@ pub(crate) async fn list(
     {
         if let Some(name) = entry.strip_suffix("\tdir") {
             let source = sources.get(name).map(
-                |s| json!({"kind":s.kind,"paused":s.paused,"last":s.last,"message":s.message}),
+                |s| json!({"kind":s.kind,"count":1+s.additional.len(),"paused":s.paused,"last":s.last,"message":s.message}),
             );
             items.push(json!({"name":name,"source":source}));
         }
@@ -293,18 +299,17 @@ impl Feishu {
         })
     }
     pub(super) async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        let reply: Value = self
+        let response = self
             .http
             .get(format!("{}{path}", self.base))
             .bearer_auth(&self.token)
             .query(query)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let status = response.status();
+        let reply: Value = response.json().await?;
         ensure!(
-            reply["code"] == 0,
+            status.is_success() && reply["code"] == 0,
             "飞书 {}：{}",
             reply["code"],
             reply["msg"]
@@ -312,9 +317,12 @@ impl Feishu {
         Ok(reply["data"].clone())
     }
     async fn node(&self, s: &Source) -> Result<Value> {
-        let mut q = vec![("token", s.token.as_str())];
-        if matches!(s.kind.as_str(), "docx" | "docs") {
-            q.push(("obj_type", if s.kind == "docs" { "doc" } else { "docx" }))
+        self.lookup(&s.kind, &s.token).await
+    }
+    async fn lookup(&self, kind: &str, token: &str) -> Result<Value> {
+        let mut q = vec![("token", token)];
+        if matches!(kind, "docx" | "docs") {
+            q.push(("obj_type", if kind == "docs" { "doc" } else { "docx" }))
         }
         let data = self.get("/wiki/v2/spaces/get_node", &q).await?;
         ensure!(data["node"].is_object(), "没有找到飞书节点");
@@ -381,25 +389,12 @@ impl Feishu {
         let mut errors = vec![];
         let mut updated = 0;
         let root = format!("{ROOT}/{name}");
-        if s.kind == "resolve" {
-            s.token = id(field(&self.node(s).await?, "space_id"))?.to_owned();
-            s.kind = "space".into();
-        }
-        if s.kind == "space" {
-            queue.push_back((
-                root.clone(),
-                json!({"space_id":s.token,"has_child":true,"obj_type":"folder"}),
-            ));
-        } else {
-            let node = match self.node(s).await {
-                Ok(node) => node,
-                Err(_) if s.kind == "docx" || s.kind == "docs" => {
-                    let kind = if s.kind == "docx" { "docx" } else { "doc" };
-                    json!({"node_token":s.token,"obj_token":s.token,"obj_type":kind,"title":name})
-                }
-                Err(e) => return Err(e),
-            };
-            queue.push_back((root.clone(), node));
+        self.resolve_space(s).await?;
+        for (kind, token) in s.roots() {
+            match self.root_node(kind, token, name).await {
+                Ok(node) => queue.push_back((root.clone(), node)),
+                Err(e) => errors.push(format!("读取飞书来源失败：{e}")),
+            }
         }
         s.block_counts.clear();
         let mut visited = HashSet::new();
@@ -411,6 +406,9 @@ impl Feishu {
                 id(key)?;
                 if !visited.insert(key.to_owned()) {
                     continue;
+                }
+                if let Ok(obj) = id(field(&n, "obj_token")) {
+                    s.objects.insert(obj.to_owned());
                 }
                 dir = format!("{parent}/{title} [{key}]");
                 if field(&n, "obj_type") != "folder" {
@@ -622,44 +620,40 @@ pub(crate) async fn change(
     let mut sources = lib.sources().await.map_err(error)?;
     let name = cmd.name;
     match cmd.action.as_str() {
+        "create_feishu" => {
+            let source = sources.get(&name).ok_or_else(|| error("此知识库未绑定飞书来源"))?;
+            let api = Feishu::connect(&state, &lib).await.map_err(error)?;
+            let result = api.create_document(source, &cmd.input, "").await.map_err(error)?;
+            return Ok(Json(result));
+        }
         "delete" => {
             delete_base(&state, &auth, &lib, &name, &mut sources).await.map_err(error)?;
             return Ok(Json(json!({"deleted": name})));
         }
-        "space" | "document" => {
-            let source = parse(&cmd.input, cmd.action == "space").map_err(error)?;
+        "space" | "document" | "add_space" | "add_document" => {
+            let adding = cmd.action.starts_with("add_");
+            let mut source = parse(&cmd.input, cmd.action.ends_with("space")).map_err(error)?;
             let dir = lib.directory(ROOT).await.map_err(error)?.join(&name);
-            if sources.contains_key(&name) || dir.exists() {
+            if adding {
+                if !fs::symlink_metadata(&dir).await.is_ok_and(|meta| meta.is_dir()) {
+                    return Err(error("未找到已有知识库"));
+                }
+            } else if sources.contains_key(&name) || dir.exists() {
                 return Err(error("请换一个未使用的知识库名称"));
             }
-            // Check access before registering a recurring job.
             let api = Feishu::connect(&state, &lib).await.map_err(error)?;
-            match source.kind.as_str() {
-                "wiki" | "resolve" => {
-                    api.node(&source).await.map_err(error)?;
-                }
-                "space" => {
-                    api.get(
-                        &format!("/wiki/v2/spaces/{}/nodes", source.token),
-                        &[("page_size", "1")],
-                    )
-                    .await
-                    .map_err(error)?;
-                }
-                "docx" => {
-                    api.get(
-                        &format!("/docx/v1/documents/{}/blocks", source.token),
-                        &[("page_size", "1")],
-                    )
-                    .await
-                    .map_err(error)?;
-                }
-                _ => {
-                    api.content(&json!({"obj_type":if source.kind=="docs"{"doc"}else{"docx"},"obj_token":source.token}),&name).await.map_err(error)?;
-                }
+            if let Some(existing) = sources.get_mut(&name) {
+                api.resolve_space(existing).await.map_err(error)?;
             }
-            fs::create_dir(dir).await.map_err(error)?;
-            sources.insert(name.clone(), source);
+            api.check_source(sources.get(&name), &mut source, &name).await.map_err(error)?;
+            if !adding {
+                fs::create_dir(dir).await.map_err(error)?;
+            }
+            if let Some(existing) = sources.get_mut(&name) {
+                existing.additional.push(sources::Binding { kind: source.kind, token: source.token });
+            } else {
+                sources.insert(name.clone(), source);
+            }
             lib.save(&sources).await.map_err(error)?;
         }
         "pause" | "resume" | "sync" => {
@@ -751,6 +745,12 @@ mod tests {
         let revision = Arc::new(AtomicUsize::new(1));
         let counter = revision.clone();
         let mock=Router::new()
+ .route("/wiki/v2/spaces/get_node",get(||async {
+    Json(json!({"code":0,"data":{"node":{"title":"Other","node_token":"extra","obj_token":"doc2","obj_type":"doc"}}}))
+ }))
+ .route("/doc/v2/doc2/raw_content",get(||async {
+    Json(json!({"code":0,"data":{"content":"additional source"}}))
+ }))
  .route("/wiki/v2/spaces/42/nodes",get(|Query(q):Query<BTreeMap<String,String>>|async move{
  let child=q.contains_key("parent_node_token");
  let node=if child {json!({"title":"Child","node_token":"c","obj_token":"doc1","obj_type":"docx"})}else{json!({"title":"Parent","node_token":"p","space_id":"42","obj_type":"folder","has_child":true})};
@@ -829,6 +829,13 @@ mod tests {
                 "{message}: {text}"
             );
         }
+        assert!(api.walk(&lib, "Team", &mut s).await?.contains("更新 0"));
+        let original = s.files["c"].clone();
+        s.additional.push(sources::Binding { kind: "wiki".into(), token: "extra".into() });
+        let message = api.walk(&lib, "Team", &mut s).await?;
+        assert!(message.contains("已读取 2 份，更新 1 份"), "{message}");
+        assert_eq!(s.files["c"], original);
+        assert!(fs::read_to_string(lib.root().join(&s.files["extra"])).await?.contains("additional source"));
         assert!(api.walk(&lib, "Team", &mut s).await?.contains("更新 0"));
         let path=&s.files["c"];
         let dir=path.rsplit_once('/').unwrap().0;

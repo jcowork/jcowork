@@ -119,7 +119,9 @@ async fn link(lib: &Library<'_>, path: &str) -> Result<Option<String>> {
     for s in sources.values() {
         for (key, p) in &s.files {
             if p == path {
-                return Ok(Some(format!("{}:{}:{}", s.kind, s.token, key)));
+                let (kind, token) = s.roots().find(|(k, t)| *k == "docx" && *t == key)
+                    .unwrap_or((&s.kind, &s.token));
+                return Ok(Some(format!("{kind}:{token}:{key}")));
             }
             // Reject filesystem aliases of a linked document on case-insensitive volumes.
             if target.is_none() || p.to_lowercase() != path.to_lowercase() {
@@ -138,11 +140,11 @@ impl Tool for Documents {
         "project_documents"
     }
     fn description(&self) -> &str {
-        "只访问当前项目知识库。list 列出文件和库名，search 按关键词查文件名与正文，read 读取。create 新建本地文档，save 保存完整正文，replace 精确替换唯一的 old 为 content，delete 删除本地文件。写操作只生成待确认预览，用户确认后才执行。飞书文档请用 replace 修改文本，append 在文末追加纯文本段落，段落间用空行。offset 是读取字符或列表结果偏移。"
+        "只访问当前项目知识库。list 列出文件和库名，search 按关键词查文件名与正文，read 读取。create 新建本地文档，create_feishu 在该库绑定的飞书文档下或飞书空间根目录新建飞书文档（path 为知识库/库名/标题.md，content 为纯文本，最多 2000 字），save 保存完整正文，replace 精确替换唯一的 old 为 content，delete 删除本地文件。写操作只生成待确认预览，用户确认后才执行。飞书文档请用 replace 修改文本，append 在文末追加纯文本段落，段落间用空行。offset 是读取字符或列表结果偏移。"
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
-        "action":{"type":"string","enum":["list","search","read","create","save","replace","append","delete"]},"path":{"type":"string","description":"知识库/库名/文件名.md"},"query":{"type":"string"},"old":{"type":"string"},"content":{"type":"string"},"offset":{"type":"integer","minimum":0}
+        "action":{"type":"string","enum":["list","search","read","create","create_feishu","save","replace","append","delete"]},"path":{"type":"string","description":"知识库/库名/文件名.md"},"query":{"type":"string"},"old":{"type":"string"},"content":{"type":"string"},"offset":{"type":"integer","minimum":0}
         }})
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> Result<String> {
@@ -208,17 +210,17 @@ impl Tool for Documents {
             return Ok(json!({"text":body.chars().skip(offset).take(12000).collect::<String>(),"length":body.chars().count()}).to_string());
         }
         ensure!(
-            matches!(action, "save" | "create" | "replace" | "append" | "delete"),
+            matches!(action, "save" | "create" | "create_feishu" | "replace" | "append" | "delete"),
             "操作无效"
         );
         let lock = lib.lock();
         let _guard = lock.lock().await;
         let before = snapshot(&lib, path).await?;
         ensure!(
-            before.is_none() == (action == "create"),
+            before.is_none() == matches!(action, "create" | "create_feishu"),
             "文件不存在或新建路径已占用"
         );
-        let remote = link(&lib, path).await?;
+        let mut remote = link(&lib, path).await?;
         ensure!(
             remote.is_none() || matches!(action, "save" | "replace" | "append"),
             "飞书源文件请在飞书中删除"
@@ -245,6 +247,11 @@ impl Tool for Documents {
                 content = original.replacen(old, &content, 1)
             }
             ensure!(content.len() <= 2_000_000, "文档过大");
+        }
+        if action == "create_feishu" {
+            let (title, source) = creation_source(&lib, path).await?;
+            create::validate(title, &content)?;
+            remote = Some(format!("{}:{}", source.kind, source.token));
         }
         DRAFTS.retain(|_, d| {
             d.created.elapsed().as_secs() < 1800
@@ -375,11 +382,32 @@ pub(crate) async fn decide(
         .filter(|d| d.visible(&u.user_id, &p, &q.conv, &bases))
         .map(|d| d.clone())
         .ok_or_else(|| error("预览已失效，请重新操作"))?;
+    if q.approve && d.action == "create_feishu" {
+        let (title, source) = creation_source(&lib, &d.path).await.map_err(error)?;
+        if d.remote != Some(format!("{}:{}", source.kind, source.token))
+            || snapshot(&lib, &d.path).await.map_err(error)?.is_some()
+        {
+            return Err(error("文件或来源已变化，请重新生成预览"));
+        }
+        let api = Feishu::connect(&state, &lib).await.map_err(error)?;
+        let result = api.create_document(&source, title, &d.content).await.map_err(error)?;
+        DRAFTS.remove(&q.id);
+        return Ok(Json(result));
+    }
     if q.approve {
         apply(&state, &lib, &d).await.map_err(error)?;
     }
     DRAFTS.remove(&q.id);
     Ok(Json(json!({"ok":true})))
+}
+
+async fn creation_source<'a>(lib: &Library<'_>, path: &'a str) -> Result<(&'a str, Source)> {
+    let mut parts = path.split('/').skip(1);
+    let name = parts.next().context("缺少知识库名称")?;
+    let title = parts.next().and_then(|p| p.strip_suffix(".md")).context("请使用知识库/库名/标题.md")?;
+    ensure!(parts.next().is_none(), "请使用知识库/库名/标题.md");
+    let source = lib.sources().await?.remove(name).context("此知识库未绑定飞书来源")?;
+    Ok((title, source))
 }
 
 async fn apply(state: &AppState, lib: &Library<'_>, d: &Draft) -> Result<()> {
