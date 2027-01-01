@@ -58,10 +58,35 @@ export default function FeedBody({ url, original, detail = false, token, format,
   const preview = useRef<HTMLDivElement>(null);
   const [data, setData] = useState<{ raw: string; more: boolean; file?: Blob }>();
   const [expanded, setExpanded] = useState(detail);
-  const [height, setHeight] = useState<number | null>(null);
+  // Undefined until measured, null when the whole document fits.
+  const [height, setHeight] = useState<number | null>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [parsed, setParsed] = useState(false);
+  const pdfAnchor = useRef<number | null>(null);
+  const measurePdf = useCallback((next: number | null) => {
+    pdfAnchor.current = null;
+    const card = root.current?.closest('.feed-card');
+    const list = card?.parentElement;
+    if (card && list) {
+      const bounds = card.getBoundingClientRect();
+      const viewport = list.getBoundingClientRect();
+      // If the reader has reached the next article, keep its top in place.
+      if (bounds.top < viewport.top && bounds.bottom < viewport.bottom) {
+        pdfAnchor.current = bounds.bottom;
+      }
+    }
+    setHeight(next);
+  }, []);
+  useLayoutEffect(() => {
+    const bottom = pdfAnchor.current;
+    pdfAnchor.current = null;
+    if (bottom === null || expanded) return;
+    const card = root.current?.closest('.feed-card');
+    if (card?.parentElement) {
+      card.parentElement.scrollTop += card.getBoundingClientRect().bottom - bottom;
+    }
+  }, [height, expanded]);
   const showParsed = useCallback(() => {
     setData(undefined);
     setHeight(null);
@@ -99,24 +124,27 @@ export default function FeedBody({ url, original, detail = false, token, format,
         else setFailed(true);
       }
     };
-    // Only request bodies near the viewport, even when the feed contains hundreds of entries.
+    // A viewport root cannot extend past the nested list's clipping edge.
+    // Use the list for both margins so a shrinking PDF can't unload and reload in a loop.
+    const node = root.current!;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) {
         observer.disconnect();
         void load();
       }
-    }, { rootMargin: '400px' });
-    observer.observe(root.current!);
+    }, { root: node.closest('.feed-list'), rootMargin: '400px' });
+    observer.observe(node);
     return () => { observer.disconnect(); controller.abort(); };
   }, [url, original, parsed, showParsed, detail, format, token, isDoc, full, loaded, attempt]);
 
   // Release the PDF worker and original bytes when a collapsed card is far away.
   useEffect(() => {
     if (expanded || !data?.file) return;
+    const node = root.current!;
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) setData(undefined);
-    }, { rootMargin: '1800px' });
-    observer.observe(root.current!);
+    }, { root: node.closest('.feed-list'), rootMargin: '1800px' });
+    observer.observe(node);
     return () => observer.disconnect();
   }, [expanded, data]);
 
@@ -139,11 +167,13 @@ export default function FeedBody({ url, original, detail = false, token, format,
       <div className={expanded ? undefined : 'feed-preview'}
         style={{
           maxHeight: expanded ? undefined : height ?? undefined,
-          minHeight: !data && !failed && format === 'pdf' ? height ?? 180 : undefined,
+          // Keep the same footprint while the worker starts or is evicted.
+          height: !expanded && !parsed && format === 'pdf'
+            ? (height === undefined ? 180 : height ?? undefined) : undefined,
         }}>
         {data?.file ? (
           <Suspense fallback={t('loading')}>
-            <FeedPdf file={data.file} expanded={expanded} onHeight={setHeight} onError={showParsed} />
+            <FeedPdf file={data.file} expanded={expanded} onHeight={expanded ? setHeight : measurePdf} onError={showParsed} />
           </Suspense>
         ) : data && format === 'html' ? (
           <FeedHtml html={data.raw} onHeight={setHeight} measure={previewHeight} />
@@ -158,13 +188,15 @@ export default function FeedBody({ url, original, detail = false, token, format,
           {t('aiSummaryRetry')}
         </button>
       ) : full ? <span>{t('loading')}</span> : null}
-      {!detail && (expanded || data?.more || (data && height !== null)) && (
+      {!detail && (expanded || data?.more || typeof height === 'number') && (
         <button className="feed-toggle" aria-expanded={expanded} onClick={() => {
           if (expanded) {
             const card = root.current?.closest('.feed-card');
             const list = card?.parentElement;
-            if (card && list && card.getBoundingClientRect().top < list.getBoundingClientRect().top) {
-              card.scrollIntoView({ block: 'start' });
+            if (card && list) {
+              // Keep the header and sidebar stationary when collapsing a long card.
+              const offset = card.getBoundingClientRect().top - list.getBoundingClientRect().top;
+              if (offset < 0) list.scrollTop += offset;
             }
           }
           setFailed(false);

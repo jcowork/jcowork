@@ -698,7 +698,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
       {/* Card list — scroll container drives incremental loading */}
       <div
         ref={listRef}
-        style={{ flex: 1, overflowY: 'auto', WebkitOverflowScrolling: 'touch' }}
+        className="feed-list"
+        style={{ flex: 1, overflowY: 'auto', overscrollBehaviorY: 'contain', WebkitOverflowScrolling: 'touch' }}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (el.scrollTop + el.clientHeight >= el.scrollHeight - 300) {

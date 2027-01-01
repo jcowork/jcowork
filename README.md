@@ -121,9 +121,9 @@ A native desktop application is available for macOS, Windows, and Linux (Ubuntu)
 
 | Platform | Format | Download |
 |----------|--------|------|
-| macOS (Apple Silicon) | `.dmg` | [Jcowork_0.2.11_aarch64.dmg](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_aarch64.dmg) |
-| Windows (x64) | `.msi` | [Jcowork_0.2.11_x64_en-US.msi](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_x64_en-US.msi) |
-| Windows (x64) | `.exe` | [Jcowork_0.2.11_x64-setup.exe](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_x64-setup.exe) |
+| macOS (Apple Silicon) | `.dmg` | [Jcowork_0.2.15_aarch64.dmg](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_aarch64.dmg) |
+| Windows (x64) | `.msi` | [Jcowork_0.2.15_x64_en-US.msi](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_x64_en-US.msi) |
+| Windows (x64) | `.exe` | [Jcowork_0.2.15_x64-setup.exe](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_x64-setup.exe) |
 
 **macOS installation:**
 1. Download and open the `.dmg` file
@@ -176,10 +176,10 @@ cd ..
 cargo tauri build
 
 # Output:
-#   target/release/bundle/dmg/Jcowork_0.2.11_aarch64.dmg       (macOS)
-#   target/release/bundle/msi/Jcowork_0.2.11_x64_en-US.msi     (Windows)
+#   target/release/bundle/dmg/Jcowork_0.2.15_aarch64.dmg       (macOS)
+#   target/release/bundle/msi/Jcowork_0.2.15_x64_en-US.msi     (Windows)
 #   target/release/jcowork-desktop                             (Linux, default build)
-#   target/release/bundle/deb/Jcowork_0.2.12_amd64.deb         (Linux, with --bundles deb)
+#   target/release/bundle/deb/Jcowork_0.2.15_amd64.deb         (Linux, with --bundles deb)
 
 # 3. Install the Python runtime environment (run once, required for web search,
 #    PDF parsing, and the Docling service)
@@ -189,7 +189,7 @@ bash scripts/setup-python.sh                                          # Linux / 
 
 > **Important:** Always run `npm run build` in `web/` before `cargo tauri build`. The Tauri bundler copies `web/dist/` into the app bundle — if the dist is stale or missing, the desktop app will show a blank screen.
 
-> **Note — Linux builds:** `tauri.conf.json` declares only macOS/Windows installer targets (`dmg`, `app`, `msi`, `nsis`), so a plain `cargo tauri build` on Ubuntu compiles the app and stops at the bare executable `target/release/jcowork-desktop` — no installer is produced. Launch it with `./target/release/jcowork-desktop` from the project root. To also produce an installable Debian package, run `cargo tauri build --bundles deb` (output: `target/release/bundle/deb/Jcowork_0.2.12_amd64.deb`).
+> **Note — Linux builds:** `tauri.conf.json` declares only macOS/Windows installer targets (`dmg`, `app`, `msi`, `nsis`), so a plain `cargo tauri build` on Ubuntu compiles the app and stops at the bare executable `target/release/jcowork-desktop` — no installer is produced. Launch it with `./target/release/jcowork-desktop` from the project root. To also produce an installable Debian package, run `cargo tauri build --bundles deb` (output: `target/release/bundle/deb/Jcowork_0.2.15_amd64.deb`).
 
 > **Note:** The desktop app requires at least one LLM API key configured in `.env`. The Docling PDF parsing service is optional and runs separately if available.
 >

@@ -119,9 +119,9 @@ jcowork-server
 
 | 平台 | 格式 | 下载 |
 |------|------|------|
-| macOS (Apple Silicon) | `.dmg` | [Jcowork_0.2.11_aarch64.dmg](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_aarch64.dmg) |
-| Windows (x64) | `.msi` | [Jcowork_0.2.11_x64_en-US.msi](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_x64_en-US.msi) |
-| Windows (x64) | `.exe` | [Jcowork_0.2.11_x64-setup.exe](https://github.com/jcowork/jcowork/releases/download/v0.2.11/Jcowork_0.2.11_x64-setup.exe) |
+| macOS (Apple Silicon) | `.dmg` | [Jcowork_0.2.15_aarch64.dmg](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_aarch64.dmg) |
+| Windows (x64) | `.msi` | [Jcowork_0.2.15_x64_en-US.msi](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_x64_en-US.msi) |
+| Windows (x64) | `.exe` | [Jcowork_0.2.15_x64-setup.exe](https://github.com/jcowork/jcowork/releases/download/v0.2.15/Jcowork_0.2.15_x64-setup.exe) |
 
 **macOS 安装：**
 1. 下载并打开 `.dmg` 文件
@@ -174,10 +174,10 @@ cd ..
 cargo tauri build
 
 # 输出：
-#   target/release/bundle/dmg/Jcowork_0.2.11_aarch64.dmg       (macOS)
-#   target/release/bundle/msi/Jcowork_0.2.11_x64_en-US.msi     (Windows)
+#   target/release/bundle/dmg/Jcowork_0.2.15_aarch64.dmg       (macOS)
+#   target/release/bundle/msi/Jcowork_0.2.15_x64_en-US.msi     (Windows)
 #   target/release/jcowork-desktop                             (Linux，默认构建)
-#   target/release/bundle/deb/Jcowork_0.2.12_amd64.deb         (Linux，使用 --bundles deb)
+#   target/release/bundle/deb/Jcowork_0.2.15_amd64.deb         (Linux，使用 --bundles deb)
 
 # 3. 安装 Python 运行环境（首次使用前执行一次，联网搜索、PDF 解析、Docling 服务必需）
 bash scripts/setup-python.sh                                          # Linux / macOS
@@ -186,7 +186,7 @@ bash scripts/setup-python.sh                                          # Linux / 
 
 > **重要：** 执行 `cargo tauri build` 前务必先在 `web/` 目录下运行 `npm run build`。Tauri 会将 `web/dist/` 复制到应用包中 — 如果 dist 目录过期或缺失，桌面应用将显示白屏。
 
-> **注意 — Linux 构建：** `tauri.conf.json` 中声明的打包目标（`dmg`、`app`、`msi`、`nsis`）仅适用于 macOS/Windows，因此在 Ubuntu 上直接运行 `cargo tauri build` 只会编译出可执行文件 `target/release/jcowork-desktop`，不会生成安装包；在项目根目录用 `./target/release/jcowork-desktop` 启动即可。如需生成 Debian 安装包，请运行 `cargo tauri build --bundles deb`（输出：`target/release/bundle/deb/Jcowork_0.2.12_amd64.deb`）。
+> **注意 — Linux 构建：** `tauri.conf.json` 中声明的打包目标（`dmg`、`app`、`msi`、`nsis`）仅适用于 macOS/Windows，因此在 Ubuntu 上直接运行 `cargo tauri build` 只会编译出可执行文件 `target/release/jcowork-desktop`，不会生成安装包；在项目根目录用 `./target/release/jcowork-desktop` 启动即可。如需生成 Debian 安装包，请运行 `cargo tauri build --bundles deb`（输出：`target/release/bundle/deb/Jcowork_0.2.15_amd64.deb`）。
 
 > **注意：** 桌面应用需要在 `.env` 中配置至少一个 LLM API Key。Docling PDF 解析服务为可选，如可用会自动连接。
 >

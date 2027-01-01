@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-agent"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-connectors"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-cron"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-daemon"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-desktop"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -2867,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-feishu"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-gateway"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-llm"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-logs"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-mail"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-memory"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-server"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-skills"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-sms"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-storage"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-tools"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "jcowork-voice"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
