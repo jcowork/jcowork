@@ -562,6 +562,7 @@ async fn main() {
         }
     };
 
+    #[cfg(target_os = "macos")]
     tauri_app.run(|app, event| {
         // macOS dock icon click while everything is hidden → bring main back.
         if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
@@ -570,6 +571,8 @@ async fn main() {
             }
         }
     });
+    #[cfg(not(target_os = "macos"))]
+    tauri_app.run(|_, _| {});
 
     info!("Jcowork Desktop stopped");
 }
