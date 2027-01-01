@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { documentImageUrl } from './documentImage';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import { feishuTables } from './feishuTables';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -18,7 +19,8 @@ function AuthImage({ src, token, alt, ...props }: { src: string; token: string; 
     if (!src) return;
     let currentUrl = '';
     let cancelled = false;
-    fetch(src, { headers: { Authorization: `Bearer ${token}` } })
+    const controller = new AbortController();
+    fetch(src, { signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined })
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.blob();
@@ -33,7 +35,7 @@ function AuthImage({ src, token, alt, ...props }: { src: string; token: string; 
       .catch(() => {
         if (!cancelled) setError(true);
       });
-    return () => { cancelled = true; if (currentUrl) URL.revokeObjectURL(currentUrl); };
+    return () => { cancelled = true; controller.abort(); if (currentUrl) URL.revokeObjectURL(currentUrl); };
   }, [src, token]);
 
   if (error) {
@@ -56,11 +58,10 @@ function AuthImage({ src, token, alt, ...props }: { src: string; token: string; 
   );
 }
 
-type PreviewProps = { content: string; filePath: string; token: string };
+type PreviewProps = { content: string; filePath: string; token: string; publicUserId?: string };
 
-export function MarkdownPreview({ content, filePath, token }: PreviewProps) {
+export function MarkdownPreview({ content, filePath, token, publicUserId }: PreviewProps) {
   const isPdf = filePath.toLowerCase().endsWith('.pdf');
-  const fileDir = filePath.includes('/') ? filePath.substring(0, filePath.lastIndexOf('/')) : '';
   return (
     <div className="pdf-markdown-preview" style={{
       fontSize: 14,
@@ -68,28 +69,27 @@ export function MarkdownPreview({ content, filePath, token }: PreviewProps) {
       color: '#c9d1d9',
     }}>
       <ReactMarkdown
+        urlTransform={(url, key) => key === 'src' && /^data:image\/(?:png|jpeg|gif|webp|bmp|avif);base64,/i.test(url)
+          ? url : defaultUrlTransform(url)}
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[feishuTables, [rehypeKatex, { trust: false, maxSize: 20, maxExpand: 1000 }]]}
         components={{
           img: ({ node, src, alt, ...props }) => {
-            if (!isPdf && src && (src.startsWith('http') || src.startsWith('data:'))) {
-              // External / inline image: render directly, no auth needed
-              return (
-                <img src={src} alt={alt || 'Document image'} style={{ maxWidth: '100%', height: 'auto', borderRadius: 6, margin: '12px 0' }} {...props} />
-              );
-            }
-            // PDF: proxy through doc/image endpoint; MD: resolve relative
-            // path against the workspace download API with Bearer token
-            const filename = src ? src.split('/').pop() : '';
-            const url = isPdf
-              ? `/api/workspace/doc/image?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(filename || '')}`
-              : `/api/workspace/download?path=${encodeURIComponent(fileDir && src ? `${fileDir}/${src}` : (src || ''))}`;
+            if (!src || !node) return alt || null;
             const sized = props.title?.match(/^feishu-width-(\d+)$/);
             if (sized) {
               props.width = Number(sized[1]) || undefined;
               props.title = undefined;
             }
-            return <AuthImage src={url} token={token} alt={alt || 'Document image'} {...props} />;
+            if (!isPdf && /^(?:https?:\/\/|\/\/|data:)/i.test(src)) {
+              return <img src={src} alt={alt || 'Document image'} loading="lazy"
+                style={{ maxWidth: '100%', height: 'auto', borderRadius: 6, margin: '12px 0' }} {...props} />;
+            }
+            const url = isPdf
+              ? `/api/workspace/doc/image?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(src.split('/').pop() || '')}`
+              : documentImageUrl(filePath, src, publicUserId);
+            if (!url) return alt || null;
+            return <AuthImage src={url} token={publicUserId === undefined ? token : ''} alt={alt} {...props} />;
           },
           table: ({ children, ...props }) => (
             <div style={{ overflow: 'auto', border: '1px solid #333', borderRadius: 6, margin: '12px 0' }}>

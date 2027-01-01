@@ -296,7 +296,7 @@ export function DocViewer() {
   
   const filename = params.path.split('/').pop() || params.path;
   const isHtml = /\.(html?|htm)$/i.test(params.path);
-  const isMd = /\.(md|markdown)$/i.test(params.path);
+  const isMd = /\.(md|markdown|mdown|mkd)$/i.test(params.path);
   const isPdf = /\.pdf$/i.test(params.path);
   // PowerPoint decks have no in-browser renderer: they show Docling's
   // Markdown extraction (one heading block per slide), like Markdown files.
@@ -476,9 +476,10 @@ export function DocViewer() {
           />
         ) : (
           <div style={{ padding: '16px 16px 32px', flex: 1, minWidth: 0 }}>
-            {isMd && !params.pub ? (
-              <MarkdownPreview content={content} filePath={params.path} token={documentToken} />
-            ) : isMd || isPresentation ? <ResultMarkdown content={content} /> : (
+            {isMd ? (
+              <MarkdownPreview content={content} filePath={params.path} token={documentToken}
+                publicUserId={params.pub ? params.userId : undefined} />
+            ) : isPresentation ? <ResultMarkdown content={content} /> : (
               <pre style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: '#c9d1d9', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: "'SF Mono', 'Fira Code', 'Consolas', monospace" }}>
                 {content}
               </pre>

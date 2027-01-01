@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useT } from '../i18n';
 import FeedBody from './FeedBody';
+import { MarkdownPreview } from './MarkdownPreview';
 import { ResultMarkdown } from './Schedule';
 import { buildDocUrl, openStandaloneDoc } from '../utils/docUrl';
 
@@ -513,6 +514,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
             <button className="feed-title" onClick={() => openDetail(entry)}>{title}</button>
             <FeedBody original={originalUrl(entry)} url={bodyUrl(entry)} token={source.token} format={format}
               document={item.type === 'document'}
+              filePath={item.type === 'document' ? item.file_path : undefined}
+              publicUserId={source.isLocal ? undefined : source.userId}
               fallback={(isTask ? item.excerpt : item.type === 'document' ? item.snippet : '') || item.summary || ''} />
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, fontSize: 11, color: '#6b7a99' }}>
               <span style={{ padding: '0 6px', borderRadius: 4, background: 'rgba(79,140,255,0.12)', color: '#8ab4f8', fontWeight: 600 }}>
@@ -773,7 +776,8 @@ export default function AiFeed({ accounts, activeToken, publicUsers, onLogin }: 
                 ) : docError ? (
                   <div style={{ color: '#e57373', padding: 40, textAlign: 'center', fontSize: 13 }}>{docError}</div>
                 ) : detailIsMd() ? (
-                  <ResultMarkdown content={docContent} />
+                  <MarkdownPreview content={docContent} filePath={detail.item.file_path} token={detail.source.token}
+                    publicUserId={detail.source.isLocal ? undefined : detail.source.userId} />
                 ) : (
                   <pre style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: '#c9d1d9', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: "'SF Mono', 'Fira Code', 'Consolas', monospace" }}>
                     {docContent}

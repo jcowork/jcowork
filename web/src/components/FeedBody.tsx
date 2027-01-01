@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../i18n';
+import { MarkdownPreview } from './MarkdownPreview';
 import { ResultMarkdown } from './Schedule';
 import FeedHtml from './FeedHtml';
 
@@ -18,6 +19,8 @@ interface Props {
   format: 'pdf' | 'html' | 'markdown' | 'text';
   fallback: string;
   document: boolean;
+  filePath?: string;
+  publicUserId?: string;
 }
 
 // Markdown headings, paragraphs and code blocks have different line heights.
@@ -52,7 +55,7 @@ function previewHeight(body: HTMLElement) {
   return null;
 }
 
-export default function FeedBody({ url, original, detail = false, token, format, fallback, document: isDoc }: Props) {
+export default function FeedBody({ url, original, detail = false, token, format, fallback, document: isDoc, filePath, publicUserId }: Props) {
   const t = useT();
   const root = useRef<HTMLDivElement>(null);
   const preview = useRef<HTMLDivElement>(null);
@@ -150,7 +153,13 @@ export default function FeedBody({ url, original, detail = false, token, format,
 
   const text = data?.raw || fallback;
   const markdown = format === 'markdown' || (parsed && format === 'pdf');
-  const content = useMemo(() => markdown && text ? <ResultMarkdown content={text} /> : text, [markdown, text]);
+  const content = useMemo(() => {
+    if (!markdown || !text) return text;
+    if (format === 'markdown' && filePath) {
+      return <MarkdownPreview content={text} filePath={filePath} token={token} publicUserId={publicUserId} />;
+    }
+    return <ResultMarkdown content={text} />;
+  }, [markdown, text, format, filePath, token, publicUserId]);
   useLayoutEffect(() => {
     const node = preview.current;
     if (!node || expanded || (format === 'pdf' && !parsed) || data?.file || format === 'html') return;
